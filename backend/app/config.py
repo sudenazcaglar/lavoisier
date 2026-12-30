@@ -1,0 +1,48 @@
+"""Server-side configuration. Never expose settings through an API response."""
+
+import os
+from pathlib import Path
+from typing import Literal
+
+from pydantic import SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="LAVOISIER_",
+        env_ignore_empty=True,
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    environment: Literal["development", "test", "production"] = "development"
+    session_signing_key: SecretStr | None = None
+    github_oauth_client_id: str | None = None
+    github_oauth_client_secret: SecretStr | None = None
+    email_api_key: SecretStr | None = None
+    azure_search_api_key: SecretStr | None = None
+
+    @model_validator(mode="after")
+    def validate_configuration(self) -> "Settings":
+        if self.environment == "production" and self.session_signing_key is None:
+            raise ValueError("A session signing key is required in production.")
+        if self.session_signing_key is not None:
+            if len(self.session_signing_key.get_secret_value().encode("utf-8")) < 32:
+                raise ValueError("The session signing key must contain at least 32 bytes.")
+        if bool(self.github_oauth_client_id) != bool(self.github_oauth_client_secret):
+            raise ValueError("GitHub OAuth requires both a client ID and a client secret.")
+        return self
+
+
+def load_settings(*, local_env_file: Path | None = None) -> Settings:
+    """Read .env only in development; deployed apps use injected environment values.
+
+    The process environment controls whether local files can be read, and has
+    precedence over the local file. Azure will inject Key Vault secret references.
+    """
+    environment = os.environ.get("LAVOISIER_ENVIRONMENT", "development")
+    env_file = None
+    if environment == "development":
+        env_file = local_env_file or Path(__file__).resolve().parents[2] / ".env"
+    return Settings(environment=environment, _env_file=env_file, _env_file_encoding="utf-8")
