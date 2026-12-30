@@ -2,6 +2,10 @@ name: Verify Azure connection
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/verify-azure-connection.yml
 
 permissions:
   contents: read
@@ -23,4 +27,13 @@ jobs:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |
           set -euo pipefail
-          az group show --name "$AZURE_RESOURCE_GROUP" --query '{name:name,location:location,provisioningState:properties.provisioningState}' --output table
+          if [[ ! "$AZURE_RESOURCE_GROUP" =~ ^[a-zA-Z0-9._-]{1,90}$ ]]; then
+            echo "::error::AZURE_RESOURCE_GROUP is missing or invalid."
+            exit 1
+          fi
+          subscription_id=$(az account show --query id --output tsv)
+          # Pin the documented Resource Groups GET API rather than the CLI SDK version.
+          az rest --method get \
+            --url "https://management.azure.com/subscriptions/${subscription_id}/resourcegroups/${AZURE_RESOURCE_GROUP}?api-version=2021-04-01" \
+            --query '{name:name,location:location,provisioningState:properties.provisioningState}' \
+            --output table
