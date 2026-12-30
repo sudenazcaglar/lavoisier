@@ -27,5 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compile budget Bicep without Azure access
-        run: az bicep build --file infra/cost/budget.bicep --stdout > /dev/null
+      - name: Compile Bicep templates without Azure access
+        run: |
+          az bicep build --file infra/cost/budget.bicep --stdout > /dev/null
+          az bicep build --file infra/foundation.bicep --stdout > /dev/null
