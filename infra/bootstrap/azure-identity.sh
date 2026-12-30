@@ -8,7 +8,8 @@
   identity_name="id-lavoisier-github-dev"
   credential_name="github-main"
   issuer="https://token.actions.githubusercontent.com"
-  subject="repo:sudenazcaglar/lavoisier:ref:refs/heads/main"
+  # Repositories using immutable GitHub OIDC subjects include owner and repository IDs.
+  subject="repo:sudenazcaglar@169690738/lavoisier@1518080607:ref:refs/heads/main"
   audience="api://AzureADTokenExchange"
 
   subscription_id=$(az account show --query id -o tsv)
