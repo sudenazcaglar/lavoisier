@@ -1,0 +1,82 @@
+name: Configure Azure budget
+
+on:
+  workflow_dispatch:
+    inputs:
+      monthly_amount:
+        description: Monthly budget amount in your Azure billing currency (whole units)
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: azure-cost-budget
+  cancel-in-progress: false
+
+jobs:
+  budget:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign in to Azure using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Create or update resource group budget
+        env:
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          MONTHLY_AMOUNT: ${{ inputs.monthly_amount }}
+          ALERT_EMAIL: ${{ secrets.AZURE_BUDGET_ALERT_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$AZURE_RESOURCE_GROUP" =~ ^[a-zA-Z0-9._-]{1,90}$ ]]; then
+            echo "::error::AZURE_RESOURCE_GROUP is missing or invalid."
+            exit 1
+          fi
+          umask 077
+          params=$(mktemp)
+          trap 'rm -f "$params"' EXIT
+          python3 - "$params" <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import sys
+
+          amount = os.environ["MONTHLY_AMOUNT"].strip()
+          email = os.environ["ALERT_EMAIL"].strip()
+          if not re.fullmatch(r"[1-9][0-9]{0,6}", amount):
+              sys.exit("Monthly amount must be a positive whole number in Azure billing currency.")
+          if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+              sys.exit("Set AZURE_BUDGET_ALERT_EMAIL to a valid email address.")
+          print(f"::add-mask::{email}")
+          start = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-01T00:00:00Z")
+          with open(sys.argv[1], "w", encoding="utf-8") as file:
+              json.dump({
+                  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+                  "contentVersion": "1.0.0.0",
+                  "parameters": {
+                      "monthlyAmount": {"value": int(amount)},
+                      "alertEmail": {"value": email},
+                      "startDate": {"value": start},
+                  },
+              }, file)
+          PY
+          az deployment group create \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name lavoisier-monthly-budget \
+            --mode Incremental \
+            --template-file infra/cost/budget.bicep \
+            --parameters "@$params" \
+            --query properties.provisioningState --output tsv
+          subscription_id=$(az account show --query id -o tsv)
+          az rest --method get \
+            --url "https://management.azure.com/subscriptions/${subscription_id}/resourcegroups/${AZURE_RESOURCE_GROUP}/providers/Microsoft.Consumption/budgets/lavoisier-monthly?api-version=2023-11-01" \
+            --query '{amount:properties.amount,currency:properties.currentSpend.unit,period:properties.timeGrain}' \
+            --output table
