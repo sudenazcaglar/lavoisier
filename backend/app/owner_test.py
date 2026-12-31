@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .catalog_extraction import CatalogValidationError
 from .catalog_sources import MAX_FILE_BYTES, prepare_source
 from .config import Settings, load_settings
 from .ingestion_service import Upload, submit_ingestion, process_ingestion
@@ -99,22 +100,27 @@ def run_live(settings, plan, uploads):
             if not products:
                 raise RuntimeError("No reviewable product draft was created.")
             print(f"PASS: {len(products)} reviewable product draft(s) saved.", flush=True)
-            # Show the actual private usage record without exposing source data.
-            with database.session() as cursor:
-                cursor.execute("""SELECT spent_microusd,reserved_microusd,consumed_requests,reserved_requests
-                                  FROM billing.grant_usage WHERE workspace_id=? AND grant_id=?""",
-                               str(WORKSPACE_ID), str(GRANT_ID))
-                row = cursor.fetchone()
-                if row is None:
-                    raise RuntimeError("Usage record not found.")
-                print(f"Metered spend estimate: ${row[0] / 1_000_000:.6f}; held reserve: ${row[1] / 1_000_000:.6f}; "
-                      f"settled requests: {row[2]}; unresolved requests: {row[3]}", flush=True)
         finally:
             try:
                 close_owner_test(database)
                 print("PASS: owner test access revoked; sponsored AI disabled.", flush=True)
             except Exception:
                 raise RuntimeError("IMPORTANT: owner test closure not confirmed. Run --close once; do not rerun AI.") from None
+            # Usage is important even when validation/persistence fails.
+            # Read it after closure, never resubmit a provider call.
+            try:
+                with database.session() as cursor:
+                    cursor.execute("""SELECT spent_microusd,reserved_microusd,consumed_requests,reserved_requests
+                                      FROM billing.grant_usage WHERE workspace_id=? AND grant_id=?""",
+                                   str(WORKSPACE_ID), str(GRANT_ID))
+                    row = cursor.fetchone()
+                if row is None:
+                    print("No AI usage reservation was recorded.", flush=True)
+                else:
+                    print(f"Metered spend estimate: ${row[0] / 1_000_000:.6f}; held reserve: ${row[1] / 1_000_000:.6f}; "
+                          f"settled requests: {row[2]}; unresolved requests: {row[3]}", flush=True)
+            except Exception:
+                print("IMPORTANT: usage audit unavailable; inspect SQL before any further test.", flush=True)
 
 
 def main():
@@ -155,6 +161,11 @@ def main():
             return 0
         run_live(settings, plan, uploads)
         return 0
+    except CatalogValidationError as exc:
+        # CatalogValidationError messages are fixed application messages,
+        # never provider JSON, document excerpts, or authentication details.
+        print(f"STOP: CatalogValidationError. {exc} Do not automatically rerun the live test.")
+        return 1
     except (Exception, KeyboardInterrupt) as exc:
         # Never print raw provider, SQL, path or credential exception contents.
         print(f"STOP: {type(exc).__name__}. Do not automatically rerun the live test.")

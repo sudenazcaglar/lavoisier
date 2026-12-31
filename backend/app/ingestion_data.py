@@ -209,7 +209,7 @@ class SqlIngestionStore:
                 raise IngestionDenied("The PDF result could not be recorded.")
 
     def fail_run(self, job: ClaimedRun, code: str) -> None:
-        if code not in ("source_invalid", "model_or_usage_uncertain", "processing_failed", "quota_denied"):
+        if code not in ("source_invalid", "model_or_usage_uncertain", "processing_failed", "quota_denied", "catalog_validation_failed"):
             raise SqlDataError("Invalid ingestion failure code.")
         with self._db.session(transactional=True) as cursor:
             cursor.execute("""
