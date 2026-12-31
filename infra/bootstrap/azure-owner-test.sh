@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run from the tracked repository in Azure Cloud Shell (Bash).
-# Only the two owner-approved metered requests may be submitted.
+# Only the explicitly approved initial or recovery requests may be submitted.
 (
   set -euo pipefail
   umask 077
@@ -8,8 +8,16 @@
   cd "$root"
   group="${LAVOISIER_RESOURCE_GROUP:-rg-lavoisier-dev}"
   [[ "$group" =~ ^[a-zA-Z0-9._-]{1,90}$ ]] || { echo 'Invalid resource group.' >&2; exit 1; }
-  if (( $# < 1 || $# > 3 )); then
-    echo 'Usage: bash infra/bootstrap/azure-owner-test.sh /path/catalog.pdf [photo.jpg] [data.csv]' >&2
+  mode=initial
+  module=backend.app.owner_test
+  prepare_confirmation="PREPARE OWNER TEST"
+  if [[ "${1:-}" == --recover && $# == 1 ]]; then
+    mode=recover
+    module=backend.app.owner_recovery
+    prepare_confirmation="PREPARE OWNER RECOVERY"
+    shift
+  elif (( $# < 1 || $# > 3 )); then
+    echo 'Usage: bash infra/bootstrap/azure-owner-test.sh /path/catalog.pdf [photo.jpg] [data.csv] | --recover' >&2
     exit 1
   fi
   files=("$@")
@@ -41,7 +49,7 @@
     set +e
     # Never rerun the metered operation, including after an uncertain result.
     if [[ "$execute_attempted" == 1 ]]; then
-      if ! "$py" -m backend.app.owner_test --close; then
+      if ! "$py" -m "$module" --close; then
         echo 'IMPORTANT: owner test closure was not confirmed. Review the SQL grant and billing policy.' >&2
         failed=1
       fi
@@ -101,7 +109,7 @@ print("PASS: verified retail rates still match the owner test quote.")' <<< "$pr
   # Verified Sweden Central retail rates: $0.40/$1.60 per million tokens,
   # $5.00 per thousand Standard document pages. Integer micro USD.
   rates=(--input-rate 400000 --output-rate 1600000 --pdf-rate 5000)
-  "$py" -m backend.app.owner_test --plan "${rates[@]}" "${files[@]}"
+  "$py" -m "$module" --plan "${rates[@]}" "${files[@]}"
 
   [[ "$(az group show --name "$group" --query tags.project -o tsv)" == Lavoisier ]] ||
     { echo 'Unexpected project resource group.' >&2; exit 1; }
@@ -160,28 +168,40 @@ PY
     { echo 'Keyless Foundry authentication is required.' >&2; exit 1; }
 
   owner="$(az ad signed-in-user show --query id -o tsv)"
-  role_definition="$(az role definition list --name 'Storage Blob Data Contributor' --query '[0].id' -o tsv)"
-  [[ "$owner" =~ ^[a-fA-F0-9-]{36}$ && "$role_definition" == */roleDefinitions/ba92f5b4-2d11-453d-a403-e96b0029c9fe ]] ||
+  [[ "$owner" =~ ^[a-fA-F0-9-]{36}$ ]] ||
     { echo 'Could not verify owner and blob role.' >&2; exit 1; }
   client_ip="$(curl -4 --fail --silent --show-error --max-time 10 https://api.ipify.org)"
   "$py" -c 'import ipaddress,sys; sys.exit(0 if ipaddress.IPv4Address(sys.argv[1]).is_global else 1)' "$client_ip"
   rule="lavoisier-owner-test-$(date +%s)-$$"
   echo 'This uses existing Azure resources, with two temporary container-scoped owner roles'
   echo 'and SQL access restricted to this Cloud Shell IPv4 address.'
-  echo 'The AI ceiling is $0.10 (two requests); small Blob transactions/storage are separate.'
+  if [[ "$mode" == recover ]]; then
+    echo 'Recovery: one additional generation request; total conservative AI upper estimate $0.077018.'
+    echo 'Original files and saved PDF analysis are reused. Small Blob transactions/storage are separate.'
+  else
+    echo 'The AI ceiling is $0.10 (two requests); small Blob transactions/storage are separate.'
+  fi
   echo 'Public trials stay disabled; no new Azure service or paid tier is created.'
-  read -r -p 'Type PREPARE OWNER TEST to continue: ' confirmation
-  if [[ "$confirmation" != 'PREPARE OWNER TEST' ]]; then
+  read -r -p "Type $prepare_confirmation to continue: " confirmation
+  if [[ "$confirmation" != "$prepare_confirmation" ]]; then
     echo 'Cancelled before any Azure changes.'
     exit 0
   fi
 
-  # Grant only missing direct contributor permissions, and remove only the
+  # Grant only missing direct container permissions, and remove only the
   # uniquely named assignments this invocation attempted to create.
   for container in source-files catalog-media; do
+    role="Storage Blob Data Contributor"
+    role_suffix=ba92f5b4-2d11-453d-a403-e96b0029c9fe
+    if [[ "$mode" == recover && "$container" == source-files ]]; then
+      role="Storage Blob Data Reader"
+      role_suffix=2a2b9908-6ea1-4ae2-8e65-a410df84e7d1
+    fi
+    role_definition="$(az role definition list --name "$role" --query '[0].id' -o tsv)"
+    [[ "$role_definition" == */roleDefinitions/"$role_suffix" ]] || { echo 'Unexpected Blob role.' >&2; exit 1; }
     scope="$storage_scope/blobServices/default/containers/$container"
     existing="$(az role assignment list --scope "$scope" \
-      --query "length([?principalId=='$owner' && roleDefinitionName=='Storage Blob Data Contributor' && scope=='$scope'])" -o tsv)"
+      --query "length([?principalId=='$owner' && roleDefinitionName=='$role' && scope=='$scope'])" -o tsv)"
     if [[ "$existing" == 0 ]]; then
       id=$("$py" -c 'import uuid; print(uuid.uuid4())')
       url="https://management.azure.com$scope/providers/Microsoft.Authorization/roleAssignments/$id?api-version=2022-04-01"
@@ -195,12 +215,26 @@ PY
       role_scopes+=("$scope")
       az rest --method put --url "$url" --body "$body" --only-show-errors --output none
     fi
-    echo "Ready: owner Blob Data Contributor on $container (only new grants are removed afterward)."
+    echo "Ready: owner $role on $container (only new grants are removed afterward)."
   done
   # Confirm actual write and delete access BEFORE consuming the one-shot grant.
   # Only these uniquely named one-byte temporary blobs are touched.
   printf 'x' > "$work/probe"
   for container in source-files catalog-media; do
+    if [[ "$mode" == recover && "$container" == source-files ]]; then
+      ready=0
+      for attempt in {1..12}; do
+        if az storage blob list --auth-mode login --account-name "$storage" --container-name "$container" \
+          --num-results 1 --only-show-errors --output none >/dev/null 2>&1; then
+          ready=1
+          break
+        fi
+        echo "Waiting for source read access (20 seconds). No AI request submitted."
+        sleep 20
+      done
+      [[ "$ready" == 1 ]] || { echo 'Source read access not ready.' >&2; exit 1; }
+      continue
+    fi
     probe="owner-test-preflight/$("$py" -c 'import uuid; print(uuid.uuid4())')"
     probe_index=${#probe_paths[@]}
     probe_paths+=("$probe")
@@ -228,8 +262,8 @@ PY
     --start-ip-address "$client_ip" --end-ip-address "$client_ip" --only-show-errors --output none
   # Serverless SQL can be sleeping. Retry ONLY this read-only check before
   # granting any AI allowance; never retry a metered inference request.
-  "$py" - <<'PY'
-import time
+  "$py" - "$mode" <<'PY'
+import sys, time
 from backend.app.config import load_settings
 from backend.app.sql_data import SqlDatabase, SqlDataError
 from backend.app.owner_test_plan import WORKSPACE_ID
@@ -244,9 +278,9 @@ try:
                     (SELECT github_trial_enabled FROM app.runtime_settings WHERE id=1),
                     (SELECT COUNT(*) FROM app.workspaces WHERE id=?)""",str(WORKSPACE_ID))
                 result=tuple(cursor.fetchone())
-            if result!=(1,0,0,0,0):
+            if result!=(1,0,0,0,1 if sys.argv[1]=="recover" else 0):
                 raise SystemExit("Unexpected owner, policy, or existing test grant; no metered requests allowed.")
-            print("PASS: SQL ready; owner test has not been authorized; all trials remain disabled.")
+            print("PASS: SQL ready; no new allowance authorized; all trials remain disabled.")
             break
         except SqlDataError:
             if attempt==5:
@@ -257,6 +291,6 @@ finally:
     db.close()
 PY
   execute_attempted=1
-  # The Python command asks for the separate explicit RUN OWNER TEST confirmation.
-  "$py" -m backend.app.owner_test --execute --resource-group "$group" "${rates[@]}" "${files[@]}"
+  # The selected Python command asks for separate explicit metered-call confirmation.
+  "$py" -m "$module" --execute --resource-group "$group" "${rates[@]}" "${files[@]}"
 )
