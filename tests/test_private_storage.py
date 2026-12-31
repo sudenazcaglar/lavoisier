@@ -18,9 +18,10 @@ class Blob:
             error.status_code = 409
             raise error
         self.data = data
+        self.metadata = kwargs["metadata"]
 
     def get_blob_properties(self):
-        return SimpleNamespace(size=len(self.data))
+        return SimpleNamespace(size=len(self.data), metadata=self.metadata)
 
     def download_blob(self, **kwargs):
         return SimpleNamespace(readall=lambda: self.data)
@@ -59,3 +60,14 @@ class StorageTests(unittest.TestCase):
         message = IngestionMessage(w, uuid4())
         storage.enqueue(message)
         self.assertEqual(IngestionMessage.decode(queue.messages[0]), message)
+
+    def test_cached_layout_digest_is_checked(self):
+        service = BlobService()
+        storage = PrivateStorage(Settings(azure_storage_account="example"), credential=object(), blob_service=service, queue_client=Queue())
+        w, r, s = uuid4(), uuid4(), uuid4()
+        data = b'{"contents":[],"usage":{}}'
+        key = storage.put_layout(w, r, s, data)
+        self.assertEqual(storage.get_layout(w, r, s), data)
+        service.files["source-files", key].data = b"x" * len(data)
+        with self.assertRaises(StorageError):
+            storage.get_layout(w, r, s)
