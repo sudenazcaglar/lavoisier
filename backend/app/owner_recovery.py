@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from uuid import UUID, uuid5
 
 from .catalog_extraction import CatalogValidationError, build_catalog_request, MAX_COMPLETION_TOKENS
-from .catalog_generation import generate_catalog
+from .catalog_generation import GenerationArchive, generate_catalog
 from .catalog_sources import attach_pdf_layout, prepare_source
 from .config import load_settings
 from .ingestion_data import IngestionDenied, SourceRecord, SqlIngestionStore
@@ -168,12 +168,9 @@ def complete_recovery(job, records, request, photos, *, store, storage, ledger, 
     try:
         draft = generate_catalog(request, workspace_id=WORKSPACE_ID, grant_id=RECOVERY_GRANT,
                                  request_key=uuid5(RECOVERY_RUN, "catalog-generation"),
-                                 ledger=ledger, model=model, approved_quote=plan.generation_quote)
-        linked = {e.source_id for item in draft.products for e in item.evidence
-                  if e.evidence_type == "visual_observation"}
-        keys = {sid: storage.put_catalog_photo(WORKSPACE_ID, RECOVERY_RUN, sid, photos[sid])
-                for sid in linked if sid in photos}
-        return store.save_draft(job, draft, photo_keys=keys)
+                                 ledger=ledger, model=model, approved_quote=plan.generation_quote,
+                                 archive=GenerationArchive(storage,WORKSPACE_ID,RECOVERY_RUN))
+        return store.save_draft(job,draft,photo_keys={})
     except Exception:
         store.fail_run(job, "processing_failed")
         raise
@@ -194,6 +191,7 @@ def run(settings, plan):
             return
         model = stack.enter_context(FoundryClient(settings))
         store = SqlIngestionStore(database)
+        store.require_review_schema()
         try:
             open_recovery(database, recovery_bound(plan))
             print(f"Private recovery run: {RECOVERY_RUN}", flush=True)

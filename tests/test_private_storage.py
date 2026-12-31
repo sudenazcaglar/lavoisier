@@ -71,3 +71,17 @@ class StorageTests(unittest.TestCase):
         service.files["source-files", key].data = b"x" * len(data)
         with self.assertRaises(StorageError):
             storage.get_layout(w, r, s)
+
+    def test_generation_snapshot_is_private_immutable_and_digest_checked(self):
+        service=BlobService()
+        storage=PrivateStorage(Settings(azure_storage_account="example"),credential=object(),blob_service=service,queue_client=Queue())
+        w,r=uuid4(),uuid4()
+        data=b'{"proposal":{"products":[]}}'
+        key=storage.put_generation_record(w,r,"proposal",data)
+        self.assertIn(("source-files",key),service.files)
+        self.assertEqual(storage.get_generation_record(w,r,"proposal"),data)
+        with self.assertRaises(StorageError):
+            storage.put_generation_record(w,r,"proposal",b"other data")
+        service.files["source-files",key].data=b"x"*len(data)
+        with self.assertRaises(StorageError):
+            storage.get_generation_record(w,r,"proposal")

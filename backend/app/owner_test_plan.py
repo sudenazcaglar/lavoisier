@@ -4,8 +4,9 @@ import json
 from dataclasses import dataclass
 from uuid import UUID
 
-from .catalog_extraction import CatalogRequest, CatalogResponse, MAX_COMPLETION_TOKENS
+from .catalog_extraction import CatalogRequest, MAX_COMPLETION_TOKENS
 from .catalog_generation import GenerationQuote, CatalogGenerationError
+from .catalog_proposals import CatalogProposal
 from .catalog_sources import PreparedSource, SourceValidationError
 
 # Stable IDs are deliberately not regenerated on retry or in a new month.
@@ -80,7 +81,7 @@ class OwnerTestPlan:
                 else:
                     raise CatalogGenerationError("Unexpected test request content.")
             messages.append({**message, "content": parts})
-        size = len(json.dumps({"messages": messages, "schema": CatalogResponse.model_json_schema()},
+        size = len(json.dumps({"messages": messages, "schema": CatalogProposal.model_json_schema()},
                               ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         if image_count > 1 or size > MAX_TEXT_AND_SCHEMA_BYTES:
             raise CatalogGenerationError("The owner test request exceeds its conservative input bound.")

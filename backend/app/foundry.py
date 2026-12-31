@@ -29,6 +29,7 @@ class FoundryError(RuntimeError):
 class ModelUsage:
     input_tokens: int
     output_tokens: int
+    model_id: str | None = None
 
     @classmethod
     def from_response(cls, response: dict[str, Any]) -> "ModelUsage":
@@ -38,7 +39,10 @@ class ModelUsage:
             output_tokens = usage.get("completion_tokens", 0)
             if any(type(x) is not int or x < 0 for x in (input_tokens, output_tokens)):
                 raise ValueError
-            return cls(input_tokens, output_tokens)
+            model_id = response.get("model")
+            if not isinstance(model_id, str) or len(model_id) > 160:
+                model_id = None
+            return cls(input_tokens, output_tokens, model_id)
         except (KeyError, AttributeError, TypeError, ValueError):
             raise FoundryError("Model usage could not be verified.") from None
 
@@ -62,6 +66,10 @@ class FoundryClient:
             follow_redirects=False,
             transport=transport,
         )
+
+    @property
+    def generation_deployment(self) -> str:
+        return self._generation
 
     def __enter__(self) -> "FoundryClient":
         return self

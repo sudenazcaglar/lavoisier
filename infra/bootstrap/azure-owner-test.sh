@@ -177,7 +177,7 @@ PY
   echo 'and SQL access restricted to this Cloud Shell IPv4 address.'
   if [[ "$mode" == recover ]]; then
     echo 'Recovery: one additional generation request; total conservative AI upper estimate $0.077018.'
-    echo 'Original files and saved PDF analysis are reused. Small Blob transactions/storage are separate.'
+    echo 'Original files and saved PDF analysis are reused; new private proposal and validation records are stored.'
   else
     echo 'The AI ceiling is $0.10 (two requests); small Blob transactions/storage are separate.'
   fi
@@ -193,10 +193,6 @@ PY
   for container in source-files catalog-media; do
     role="Storage Blob Data Contributor"
     role_suffix=ba92f5b4-2d11-453d-a403-e96b0029c9fe
-    if [[ "$mode" == recover && "$container" == source-files ]]; then
-      role="Storage Blob Data Reader"
-      role_suffix=2a2b9908-6ea1-4ae2-8e65-a410df84e7d1
-    fi
     role_definition="$(az role definition list --name "$role" --query '[0].id' -o tsv)"
     [[ "$role_definition" == */roleDefinitions/"$role_suffix" ]] || { echo 'Unexpected Blob role.' >&2; exit 1; }
     scope="$storage_scope/blobServices/default/containers/$container"
@@ -221,20 +217,6 @@ PY
   # Only these uniquely named one-byte temporary blobs are touched.
   printf 'x' > "$work/probe"
   for container in source-files catalog-media; do
-    if [[ "$mode" == recover && "$container" == source-files ]]; then
-      ready=0
-      for attempt in {1..12}; do
-        if az storage blob list --auth-mode login --account-name "$storage" --container-name "$container" \
-          --num-results 1 --only-show-errors --output none >/dev/null 2>&1; then
-          ready=1
-          break
-        fi
-        echo "Waiting for source read access (20 seconds). No AI request submitted."
-        sleep 20
-      done
-      [[ "$ready" == 1 ]] || { echo 'Source read access not ready.' >&2; exit 1; }
-      continue
-    fi
     probe="owner-test-preflight/$("$py" -c 'import uuid; print(uuid.uuid4())')"
     probe_index=${#probe_paths[@]}
     probe_paths+=("$probe")
@@ -276,9 +258,10 @@ try:
                     (SELECT sponsored_ai_enabled FROM billing.policy WHERE id=1),
                     (SELECT monthly_cap_microusd FROM billing.policy WHERE id=1),
                     (SELECT github_trial_enabled FROM app.runtime_settings WHERE id=1),
+                    (SELECT COUNT(*) FROM dbo.schema_migrations WHERE version=3),
                     (SELECT COUNT(*) FROM app.workspaces WHERE id=?)""",str(WORKSPACE_ID))
                 result=tuple(cursor.fetchone())
-            if result!=(1,0,0,0,1 if sys.argv[1]=="recover" else 0):
+            if result!=(1,0,0,0,1,1 if sys.argv[1]=="recover" else 0):
                 raise SystemExit("Unexpected owner, policy, or existing test grant; no metered requests allowed.")
             print("PASS: SQL ready; no new allowance authorized; all trials remain disabled.")
             break

@@ -89,6 +89,7 @@ def run_live(settings, plan, uploads):
         from .ingestion_data import SqlIngestionStore
         store = SqlIngestionStore(database)
         ledger = SqlQuotaLedger(database)
+        store.require_review_schema()
         open_owner_test(database)
         try:
             submission = submit_ingestion(workspace_id=WORKSPACE_ID, grant_id=GRANT_ID,

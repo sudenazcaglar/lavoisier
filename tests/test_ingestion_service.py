@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from pypdf import PdfWriter
 
-from backend.app.catalog_extraction import CatalogResponse
+from backend.app.catalog_proposals import CatalogProposal
 from backend.app.catalog_generation import CatalogGenerationError, GenerationQuote
 from backend.app.ingestion_data import ClaimedRun, SourceRecord, IngestionDenied
 from backend.app.ingestion_service import Upload, PdfQuote, submit_ingestion, process_ingestion
@@ -19,6 +19,9 @@ class MemoryStore:
         self.events = events
         self.job = None
         self.claimed = False
+
+    def require_review_schema(self):
+        pass
 
     def create_run(self, workspace, grant, run, records):
         self.events.append("record")
@@ -57,6 +60,7 @@ class MemoryStorage:
         self.events = events
         self.files = {}
         self.queue_fails = queue_fails
+        self.records = {}
 
     def put_source(self, workspace, source, data):
         self.events.append("upload")
@@ -72,6 +76,10 @@ class MemoryStorage:
         self.events.append("enqueue")
         if self.queue_fails:
             raise StorageError("Uncertain")
+
+    def put_generation_record(self, workspace, run, kind, data):
+        self.events.append("archive_"+kind)
+        self.records[(workspace,run,kind)] = data
 
     def put_layout(self, *_):
         self.events.append("layout_blob")
@@ -97,7 +105,7 @@ class Model:
     def generate_structured(self, messages, response_model, *, max_completion_tokens):
         self.events.append("generate")
         products = [] if self.product is None else [self.product]
-        return CatalogResponse.model_validate({"products": products, "more_products": False, "notice": None}), SimpleNamespace(input_tokens=10, output_tokens=10)
+        return CatalogProposal.model_validate({"products": products, "more_products": False, "notice": None}), SimpleNamespace(input_tokens=10, output_tokens=10)
 
 
 class Documents:
@@ -130,7 +138,8 @@ def pdf_file():
 def product(ref):
     return {"title": "Ceramic mug", "sku": None, "category": None, "description": None,
             "price_amount": None, "currency": None, "attributes": [], "variants": [],
-            "evidence": [{"field_path": "title", "source_ref": ref, "excerpt": "Ceramic mug"}], "review_notes": []}
+            "source_sections": [{"start_ref": ref, "end_ref": ref, "start_anchor": "Ceramic mug", "end_anchor":"Ceramic mug"}],
+            "photo_matches": [], "review_notes": []}
 
 
 class IngestionTests(unittest.TestCase):
@@ -174,6 +183,16 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(self.events.count("generate"), 1)
         self.assertEqual(self.events.count("saved"), 1)
         self.assertLess(self.events.index("reserve_catalog_generation"), self.events.index("generate"))
+
+    def test_missing_review_migration_stops_before_claim_or_model(self):
+        msg,_=self.submit(Upload("catalog.txt",b"Ceramic mug"))
+        def missing():
+            raise IngestionDenied("Missing review migration")
+        self.store.require_review_schema=missing
+        with self.assertRaises(IngestionDenied):
+            self.process(msg,"S1:line-1")
+        self.assertNotIn("claim",self.events)
+        self.assertNotIn("generate",self.events)
 
     def test_queue_uncertainty_preserves_ready_record_without_new_job(self):
         self.storage.queue_fails = True

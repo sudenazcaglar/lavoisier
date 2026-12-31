@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
-# Apply migration 0002 as the resource owner, then close temporary SQL access.
-# Upload the repository's 0002_ingestion_lifecycle.sql to Cloud Shell before running.
+# Apply migration 0002 or 0003 as resource owner, then close temporary SQL access.
 (
   set -euo pipefail
   umask 077
   group="${LAVOISIER_RESOURCE_GROUP:-rg-lavoisier-dev}"
-  migration="${LAVOISIER_MIGRATION_FILE:-$HOME/0002_ingestion_lifecycle.sql}"
-  if [[ ! "$group" =~ ^[a-zA-Z0-9._-]{1,90}$ || ! -f "$migration" ]]; then
-    echo 'Invalid resource group or missing 0002_ingestion_lifecycle.sql.' >&2
+  mode=ingestion
+  filename=0002_ingestion_lifecycle.sql
+  checksum=78e013812d67a08b8a3ed544d92e2162b06d340bf95c5248f096240f570acef4
+  if [[ "${1:-}" == --review && $# == 1 ]]; then
+    mode=review
+    filename=0003_catalog_review_payload.sql
+    checksum=b62390df8674a73dce2c763713f7837ec63f1dbe5e82e90a8c01f6f84df43506
+  elif (( $# != 0 )); then
+    echo 'Usage: azure-database-upgrade.sh [--review]' >&2
     exit 1
   fi
-  if [[ "$(sha256sum "$migration" | cut -d ' ' -f 1)" != "78e013812d67a08b8a3ed544d92e2162b06d340bf95c5248f096240f570acef4" ]]; then
+  local_migration="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/data/migrations/$filename"
+  default_migration="$HOME/$filename"
+  if [[ -f "$local_migration" ]]; then default_migration="$local_migration"; fi
+  migration="${LAVOISIER_MIGRATION_FILE:-$default_migration}"
+  if [[ ! "$group" =~ ^[a-zA-Z0-9._-]{1,90}$ || ! -f "$migration" ]]; then
+    echo "Invalid resource group or missing $filename." >&2
+    exit 1
+  fi
+  if [[ "$(sha256sum "$migration" | cut -d ' ' -f 1)" != "$checksum" ]]; then
     echo 'Migration checksum mismatch. Download the exact migration from GitHub.' >&2
     exit 1
   fi
@@ -70,7 +83,7 @@ if json.load(sys.stdin) != {"free": True, "exhaustion": "AutoPause"}:
   client_ip=$(curl -4 --fail --silent --show-error --max-time 10 https://api.ipify.org)
   python3 -c 'import ipaddress,sys; sys.exit(0 if ipaddress.IPv4Address(sys.argv[1]).is_global else 1)' "$client_ip"
   echo "SQL server: $server"
-  echo 'Temporarily allow this Cloud Shell IPv4 address, apply the ingestion migration, check the job lifecycle, and close access.'
+  echo "Temporarily allow this Cloud Shell IPv4 address, apply $filename, verify it, and close access."
   echo 'No paid resources, model calls, or changes to the free-tier settings.'
   read -r -p 'Type UPGRADE to continue: ' confirmation
   if [[ "$confirmation" != UPGRADE ]]; then
@@ -90,7 +103,7 @@ if json.load(sys.stdin) != {"free": True, "exhaustion": "AutoPause"}:
     fi
     if [[ "$network_attempted" == 1 ]]; then
       az sql server update --resource-group "$group" --name "$server" --enable-public-network false --output none || cleanup_failed=1
-      if [[ "$(az sql server show --resource-group "$group" --name "$server" --query publicNetworkAccess -o tsv)" != Disabled ]]; then
+      if [[ "$(az sql server show --resource-group "$group" --name "$server" --query publicNetworkAccess -o tsv)" != Disabled ]] ||\n         [[ "$(az sql server firewall-rule list --resource-group "$group" --server "$server" --query "length([?name=='$rule'])" -o tsv)" != 0 ]]; then
         cleanup_failed=1
       fi
     fi
@@ -121,7 +134,39 @@ if json.load(sys.stdin) != {"free": True, "exhaustion": "AutoPause"}:
   fi
   cat "$migration" > "$work/upgrade.sql"
   printf '\nGO\n' >> "$work/upgrade.sql"
-  cat >> "$work/upgrade.sql" <<'SQL'
+  if [[ "$mode" == review ]]; then
+    cat >> "$work/upgrade.sql" <<'REVIEW_SQL'
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+IF NOT EXISTS (SELECT 1 FROM dbo.schema_migrations WHERE version=3)
+    THROW 51091, 'Review migration missing.', 1;
+IF NOT EXISTS (SELECT 1 FROM billing.policy WHERE id=1 AND sponsored_ai_enabled=0 AND monthly_cap_microusd=0)
+ OR NOT EXISTS (SELECT 1 FROM app.runtime_settings WHERE id=1 AND github_trial_enabled=0)
+    THROW 51091, 'AI access must remain disabled.', 1;
+DECLARE @w uniqueidentifier=NEWID(), @p uniqueidentifier=NEWID();
+BEGIN TRY
+    BEGIN TRANSACTION;
+    INSERT app.workspaces(id,name,workspace_kind) VALUES(@w,N'Rollback-only review check','owner');
+    INSERT app.products(workspace_id,id,title,review_payload_json)
+      VALUES(@w,@p,N'Rollback-only product',N'{"fields":{"price_amount":{"value":"99","status":"review_required"}}}');
+    IF NOT EXISTS (SELECT 1 FROM app.products WHERE workspace_id=@w AND id=@p
+        AND price_amount IS NULL AND review_state='needs_review'
+        AND JSON_VALUE(review_payload_json,'$.fields.price_amount.value')='99')
+        THROW 51092, 'Review proposal must remain separate from canonical data.', 1;
+    ROLLBACK;
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT>0 ROLLBACK;
+    THROW;
+END CATCH;
+IF EXISTS (SELECT 1 FROM app.workspaces WHERE id=@w)
+    THROW 51093, 'Rollback check left data behind.', 1;
+PRINT 'PASS: review payload remains separate from canonical data; test rows rolled back.';
+PRINT 'PASS: sponsored AI and public trials remain disabled.';
+GO
+REVIEW_SQL
+  else
+    cat >> "$work/upgrade.sql" <<'SQL'
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 IF NOT EXISTS (SELECT 1 FROM dbo.schema_migrations WHERE version=2)
@@ -178,6 +223,7 @@ PRINT 'PASS: upload gate, duplicate claim prevention, draft linkage and lifetime
 PRINT 'PASS: sponsored AI and public trials remain disabled.';
 GO
 SQL
+  fi
 
   network_attempted=1
   az sql server update --resource-group "$group" --name "$server" --enable-public-network true --output none
@@ -200,5 +246,5 @@ SQL
     exit 1
   fi
   sqlcmd "${sqlargs[@]}" -i "$work/upgrade.sql"
-  echo 'Database ingestion upgrade finished.'
+  echo "Database $mode upgrade finished."
 )

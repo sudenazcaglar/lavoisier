@@ -5,13 +5,16 @@ quote. No provider request is allowed without a durable reservation. No live
 pricing assumptions, trial approvals, or automatic retries are defined here.
 """
 
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import UUID
 
 from .catalog_extraction import (
-    CatalogDraft, CatalogRequest, CatalogResponse, reconcile_catalog_response,
+    CatalogDraft, CatalogRequest, CatalogValidationError,
 )
+from .catalog_proposals import CatalogProposal, SCHEMA_VERSION, evaluate_proposal
 
 _MICROUSD_DIVISOR = 1_000_000
 
@@ -26,8 +29,8 @@ class Usage(Protocol):
 
 
 class CatalogModel(Protocol):
-    def generate_structured(self, messages: list[dict[str, Any]], response_model: type[CatalogResponse],
-                            *, max_completion_tokens: int) -> tuple[CatalogResponse, Usage]: ...
+    def generate_structured(self, messages: list[dict[str, Any]], response_model: type[CatalogProposal],
+                            *, max_completion_tokens: int) -> tuple[CatalogProposal, Usage]: ...
 
 
 class QuotaLedger(Protocol):
@@ -63,11 +66,61 @@ class GenerationQuote:
         return (numerator + _MICROUSD_DIVISOR - 1) // _MICROUSD_DIVISOR
 
 
+
+def _manifest(request: CatalogRequest) -> list[dict]:
+    # Store identifiers, positions and digests, not a second copy of the
+    # entire input document or image. Original source/layout blobs are private.
+    return [{"ref":key,"source_id":str(ref.source_id),"locator":ref.locator,
+             "source_sha256":ref.source_sha256,"photo_sha256":ref.photo_sha256,
+             "text_sha256":hashlib.sha256(ref.text.encode("utf-8")).hexdigest() if ref.text is not None else None}
+            for key,ref in request.references.items()]
+
+
+def _json_bytes(value):
+    return json.dumps(value,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class GenerationArchive:
+    storage: Any
+    workspace_id: UUID
+    run_id: UUID
+
+    def save_proposal(self, request, result, usage, request_key, deployment):
+        self.storage.put_generation_record(self.workspace_id,self.run_id,"proposal",_json_bytes({
+            "schema_version":SCHEMA_VERSION,"request_key":str(request_key),
+            "deployment":deployment,"model":getattr(usage,"model_id",None),
+            "product_limit":request.product_limit,"references":_manifest(request),
+            "usage":{"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens},
+            "proposal":result.model_dump(mode="json")
+        }))
+
+    def save_validation(self, report):
+        self.storage.put_generation_record(self.workspace_id,self.run_id,"validation",_json_bytes(report))
+
+
+def replay_proposal(snapshot: bytes, request: CatalogRequest) -> CatalogDraft:
+    """Re-evaluate a saved proposal offline against the identical source manifest."""
+    if not isinstance(snapshot,bytes) or not 1 <= len(snapshot) <= 2*1024*1024:
+        raise CatalogValidationError("Invalid saved proposal size.")
+    try:
+        saved=json.loads(snapshot)
+        if (saved["schema_version"]!=SCHEMA_VERSION or saved["product_limit"]!=request.product_limit
+                or saved["references"]!=_manifest(request)):
+            raise ValueError
+        proposal=CatalogProposal.model_validate(saved["proposal"])
+    except (ValueError,KeyError,TypeError):
+        raise CatalogValidationError("Saved proposal does not match the original input references.") from None
+    return evaluate_proposal(request,proposal)
+
 def generate_catalog(
     request: CatalogRequest, *, workspace_id: UUID, grant_id: UUID, request_key: UUID,
-    ledger: QuotaLedger, model: CatalogModel, approved_quote: GenerationQuote | None = None,
+    ledger: QuotaLedger, model: CatalogModel, archive: GenerationArchive,
+    approved_quote: GenerationQuote | None = None,
 ) -> CatalogDraft:
     """Produce catalog review drafts, with one metered model request at most."""
+    if archive is None or archive.workspace_id != workspace_id:
+        raise CatalogGenerationError("A workspace-scoped private generation archive is required.")
     if approved_quote is None:
         raise CatalogGenerationError("Sponsored catalog inference has not been approved.")
     if any(not isinstance(value, UUID) for value in (workspace_id, grant_id, request_key)):
@@ -86,7 +139,7 @@ def generate_catalog(
     if not isinstance(reservation_id, UUID):
         raise CatalogGenerationError("A durable usage reservation was not returned.")
     try:
-        result, usage = model.generate_structured(request.messages, CatalogResponse,
+        result, usage = model.generate_structured(request.messages, CatalogProposal,
                                                   max_completion_tokens=request.max_completion_tokens)
         actual = approved_quote.cost(usage.input_tokens, usage.output_tokens)
     except Exception:
@@ -98,6 +151,13 @@ def generate_catalog(
         except Exception:
             raise CatalogGenerationError("Model outcome and usage reconciliation are uncertain; do not retry.") from None
         raise CatalogGenerationError("Model request or usage is uncertain; do not retry automatically.") from None
+    # Checkpoint the original structured proposal before any field validation.
+    # Even a storage failure must not prevent settlement of a billed request.
+    archive_failed=False
+    try:
+        archive.save_proposal(request,result,usage,request_key,getattr(model,"generation_deployment",None))
+    except Exception:
+        archive_failed=True
     try:
         # Record the actual cost even when it exceeded the reserve. The real
         # SQL procedure then disables future sponsored submissions.
@@ -105,5 +165,22 @@ def generate_catalog(
                         outcome="settled", actual_microusd=actual)
     except Exception:
         raise CatalogGenerationError("Generation completed but usage reconciliation failed; do not retry.") from None
-    # Evidence validation can reject the result, but never erase its cost.
-    return reconcile_catalog_response(request, result)
+    if archive_failed:
+        raise CatalogGenerationError("Generation was billed but its private checkpoint failed; do not retry.")
+    # Reconciliation is entirely local; save the diagnostics before returning
+    # a draft, including the reason if an unsupported candidate was omitted.
+    try:
+        draft=evaluate_proposal(request,result)
+    except Exception:
+        try:
+            archive.save_validation({"schema_version":SCHEMA_VERSION,"error_code":"validation_failed"})
+        except Exception:
+            pass
+        raise CatalogValidationError("Local validation failed; replay the saved proposal.") from None
+    try:
+        archive.save_validation(draft.validation_report)
+    except Exception:
+        raise CatalogGenerationError("The private validation report could not be saved; replay the saved proposal.") from None
+    if not draft.products and (result.products or result.more_products):
+        raise CatalogValidationError("No grounded product draft could be saved; inspect the private validation report.")
+    return draft
