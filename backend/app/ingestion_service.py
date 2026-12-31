@@ -15,6 +15,7 @@ from .catalog_sources import SourceValidationError, attach_pdf_layout, prepare_s
 from .ingestion_data import ClaimedRun, IngestionDenied, SourceRecord
 from .private_storage import IngestionMessage, StorageError
 from .sql_data import QuotaDenied
+from .owner_test_plan import OwnerTestPlan, WORKSPACE_ID, GRANT_ID, PRODUCT_CAP
 
 MAX_BATCH_BYTES = 50 * 1024 * 1024
 
@@ -31,8 +32,10 @@ class Submission:
     enqueue_confirmed: bool
 
 
-def submit_ingestion(*, workspace_id: UUID, grant_id: UUID, uploads: list[Upload], store, storage) -> Submission:
+def submit_ingestion(*, workspace_id: UUID, grant_id: UUID, uploads: list[Upload], store, storage, enqueue_job: bool = True) -> Submission:
     """Prepare all files before touching storage and track every uploaded blob."""
+    if not enqueue_job and (workspace_id, grant_id) != (WORKSPACE_ID, GRANT_ID):
+        raise IngestionDenied("Only the internal owner test may run without a hosted queue worker.")
     if not 1 <= len(uploads) <= 10 or sum(len(v.data) for v in uploads) > MAX_BATCH_BYTES:
         raise SourceValidationError("Upload one to ten files totaling at most 50 MiB.")
     prepared = [prepare_source(uuid4(), entry.filename, entry.data) for entry in uploads]
@@ -48,6 +51,8 @@ def submit_ingestion(*, workspace_id: UUID, grant_id: UUID, uploads: list[Upload
         store.fail_upload(workspace_id, run_id)
         raise StorageError("The upload did not finish; no AI work was submitted.") from None
     store.mark_uploads_ready(workspace_id, run_id)
+    if not enqueue_job:
+        return Submission(run_id, False)
     try:
         storage.enqueue(IngestionMessage(workspace_id, run_id))
     except StorageError:
@@ -116,6 +121,7 @@ def _analyze_pdf(job: ClaimedRun, source, *, quote: PdfQuote, ledger, documents,
 
 def process_ingestion(message: IngestionMessage, *, store, storage, ledger, model, documents,
                       generation_quote: GenerationQuote | None = None, pdf_quote: PdfQuote | None = None,
+                      owner_test: OwnerTestPlan | None = None,
                       sleep=time.sleep) -> tuple[UUID, ...] | None:
     """Process a claimed queue message once; store drafts, never publish them.
 
@@ -123,12 +129,21 @@ def process_ingestion(message: IngestionMessage, *, store, storage, ledger, mode
     Duplicate deliveries return None when their durable job was already claimed.
     An uncertain operation keeps its reservation and is not automatically retried.
     """
+    if owner_test is not None:
+        if message.workspace_id != WORKSPACE_ID or generation_quote is not None or pdf_quote is not None:
+            raise IngestionDenied("The owner test cannot authorize another workspace or override its quote.")
+        generation_quote = owner_test.generation_quote
+        pdf_quote = PdfQuote(owner_test.pdf_page_rate_microusd)
+    elif message.workspace_id == WORKSPACE_ID:
+        raise IngestionDenied("The test workspace requires the approved owner test plan.")
     if generation_quote is None or pdf_quote is None:
         raise IngestionDenied("Ingestion pricing has not been approved.")
     job = store.claim(message.workspace_id, message.run_id)
     if job is None:
         return None
     try:
+        if owner_test is not None and (job.grant_id != GRANT_ID or not 1 <= job.product_limit <= PRODUCT_CAP):
+            raise IngestionDenied("The claimed test grant or product allowance is invalid.")
         prepared = []
         photo_data = {}
         # Fully validate all originals before submitting any paid analysis.
@@ -141,10 +156,14 @@ def process_ingestion(message: IngestionMessage, *, store, storage, ledger, mode
             prepared.append(source)
             if source.image is not None:
                 photo_data[source.source_id] = source.image
+        if owner_test is not None:
+            owner_test.check_sources(prepared)
         resolved = [_analyze_pdf(job, s, quote=pdf_quote, ledger=ledger, documents=documents,
                                  store=store, storage=storage, sleep=sleep) if s.pdf is not None else s
                     for s in prepared]
         request = build_catalog_request(resolved, product_limit=job.product_limit)
+        if owner_test is not None:
+            owner_test.check_request(request)
         draft = generate_catalog(request, workspace_id=job.workspace_id, grant_id=job.grant_id,
                                  request_key=uuid5(job.run_id, "catalog-generation"),
                                  ledger=ledger, model=model, approved_quote=generation_quote)
