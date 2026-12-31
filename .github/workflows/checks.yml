@@ -31,3 +31,6 @@ jobs:
         run: |
           az bicep build --file infra/cost/budget.bicep --stdout > /dev/null
           az bicep build --file infra/foundation.bicep --stdout > /dev/null
+
+          az bicep build --file infra/ai/foundry.bicep --stdout > /dev/null
+          bash -n infra/cost/check-budget.sh

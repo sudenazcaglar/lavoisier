@@ -1,0 +1,59 @@
+name: Azure Foundry
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Preview changes or explicitly deploy the low-cost Foundry models
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+        default: plan
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: azure-foundation
+  cancel-in-progress: false
+
+jobs:
+  foundry:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign in to Azure using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Preview or deploy Foundry and the model deployments
+        env:
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$AZURE_RESOURCE_GROUP" =~ ^[a-zA-Z0-9._-]{1,90}$ ]]; then
+            echo "::error::AZURE_RESOURCE_GROUP is missing or invalid."
+            exit 1
+          fi
+          args=(--resource-group "$AZURE_RESOURCE_GROUP" --name lavoisier-foundry
+            --template-file infra/ai/foundry.bicep --mode Incremental)
+
+          if [[ "$OPERATION" == plan ]]; then
+            az deployment group what-if "${args[@]}" --result-format ResourceIdOnly
+            exit 0
+          fi
+          if [[ "$OPERATION" != apply ]]; then
+            echo "::error::Invalid deployment operation."
+            exit 1
+          fi
+
+          bash infra/cost/check-budget.sh
+          az deployment group create "${args[@]}" \
+            --query properties.outputs --output json
