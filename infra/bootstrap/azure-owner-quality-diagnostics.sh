@@ -45,14 +45,59 @@
 
   echo 'Read three existing private JSON records only. No SQL access or AI requests.'
   echo 'If necessary, temporarily grant the signed-in owner Blob Reader on source-files.'
-  read -r -p 'Type READ DIAGNOSTICS to continue: ' confirmation
-  [[ "$confirmation" == 'READ DIAGNOSTICS' ]] || { echo 'Cancelled.'; exit 0; }
 
   blob_args=(--account-name "$storage" --container-name "$container" --auth-mode login --only-show-errors)
-  can_read() {
-    az storage blob show "${blob_args[@]}" --name "$prefix/proposal.json" --query name -o tsv >/dev/null 2>&1
+  # Require a complete, digest-verified read, not just permission to inspect a
+  # blob's metadata. During RBAC propagation, the metadata and content reads
+  # can succeed at different times. Retry only existing, immutable blob reads.
+  fetch_once() {
+    local key="$1" output="$2" digest
+    if ! digest="$(az storage blob show "${blob_args[@]}" --name "$key" --query metadata.sha256 -o tsv 2>"$work/read-error")"; then
+      return 75
+    fi
+    [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || { echo 'Invalid archived digest.' >&2; return 1; }
+    rm -f -- "$output"
+    if ! az storage blob download "${blob_args[@]}" --name "$key" --file "$output" --no-progress -o none 2>"$work/read-error"; then
+      return 75
+    fi
+    python3 - "$output" "$digest" <<'PY_CHECK'
+import hashlib, pathlib, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+if not 1 <= len(data) <= 2 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != sys.argv[2]:
+    raise SystemExit("Archive digest or size mismatch.")
+PY_CHECK
   }
-  if ! can_read; then
+  fetch_with_wait() {
+    local key="$1" output="$2" attempt rc
+    for attempt in {1..12}; do
+      if fetch_once "$key" "$output"; then
+        echo "PASS: read and verified ${key##*/}."
+        return 0
+      else
+        rc=$?
+      fi
+      [[ "$rc" == 75 ]] || return "$rc"
+      if [[ "$attempt" == 12 ]]; then
+        echo "Could not read ${key##*/} after waiting for Blob Reader access." >&2
+        cat "$work/read-error" >&2
+        return 1
+      fi
+      echo "Waiting for read access to ${key##*/} (15 seconds); no AI requests."
+      sleep 15
+    done
+  }
+
+  if fetch_once "$prefix/proposal.json" "$work/proposal.json"; then
+    echo 'PASS: read and verified proposal.json with existing access.'
+  else
+    rc=$?
+    [[ "$rc" == 75 ]] || exit "$rc"
+    # An authorization failure is the only reason to request a temporary role.
+    # Preserve the existing access level on missing/corrupt records or other failures.
+    if ! grep -Eiq 'required permissions|authorizationpermissionmismatch|authorizationfailure|forbidden|(^|[^0-9])403([^0-9]|$)|not authorized' "$work/read-error"; then
+      cat "$work/read-error" >&2
+      exit 1
+    fi
     owner="$(az ad signed-in-user show --query id -o tsv)"
     [[ "$owner" =~ ^[a-fA-F0-9-]{36}$ ]]
     role_definition="$(az role definition list --name 'Storage Blob Data Reader' --query '[0].id' -o tsv)"
@@ -61,28 +106,10 @@
     role_url="https://management.azure.com$scope/providers/Microsoft.Authorization/roleAssignments/$role_id?api-version=2022-04-01"
     body="$(python3 -c 'import json,sys; print(json.dumps({"properties":{"principalId":sys.argv[1],"roleDefinitionId":sys.argv[2],"principalType":"User"}}))' "$owner" "$role_definition")"
     az rest --method put --url "$role_url" --body "$body" --only-show-errors -o none
-    ready=0
-    for attempt in {1..12}; do
-      if can_read; then ready=1; break; fi
-      echo 'Waiting for temporary read access (15 seconds); no AI requests.'
-      sleep 15
-    done
-    [[ "$ready" == 1 ]] || { echo 'Read access not ready.' >&2; exit 1; }
+    echo 'Temporary Blob Reader assigned; waiting for complete data access.'
+    fetch_with_wait "$prefix/proposal.json" "$work/proposal.json"
   fi
-  fetch_record() {
-    local key="$1" output="$2" digest
-    digest="$(az storage blob show "${blob_args[@]}" --name "$key" --query metadata.sha256 -o tsv)"
-    [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || { echo 'Invalid archived digest.' >&2; return 1; }
-    az storage blob download "${blob_args[@]}" --name "$key" --file "$output" --no-progress -o none
-    python3 - "$output" "$digest" <<'PY'
-import hashlib, pathlib, sys
-data = pathlib.Path(sys.argv[1]).read_bytes()
-if not 1 <= len(data) <= 2 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != sys.argv[2]:
-    raise SystemExit("Archive digest or size mismatch.")
-PY
-  }
-  fetch_record "$prefix/proposal.json" "$work/proposal.json"
-  fetch_record "$prefix/validation.json" "$work/validation.json"
+  fetch_with_wait "$prefix/validation.json" "$work/validation.json"
   pdf_source="$(python3 - "$work/proposal.json" <<'PY'
 import json, sys, uuid
 with open(sys.argv[1], encoding="utf-8") as f:
@@ -95,7 +122,7 @@ if len(sources) != 1:
 print(sources.pop())
 PY
 )"
-  fetch_record "workspaces/$workspace/runs/$original_run/sources/$pdf_source/layout.json" "$work/layout.json"
+  fetch_with_wait "workspaces/$workspace/runs/$original_run/sources/$pdf_source/layout.json" "$work/layout.json"
   python3 - "$work" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
