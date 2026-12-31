@@ -1,0 +1,99 @@
+name: Azure SQL database
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Preview changes or explicitly deploy the auto-pausing free tier database
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+        default: plan
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: azure-foundation
+  cancel-in-progress: false
+
+jobs:
+  database:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign in to Azure using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Preview or deploy the free tier database
+        env:
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          OPERATION: ${{ inputs.operation }}
+          SQL_ADMIN_OBJECT_ID: ${{ secrets.AZURE_SQL_ADMIN_OBJECT_ID }}
+          SQL_ADMIN_LOGIN: ${{ secrets.AZURE_SQL_ADMIN_LOGIN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$AZURE_RESOURCE_GROUP" =~ ^[a-zA-Z0-9._-]{1,90}$ ]]; then
+            echo "::error::AZURE_RESOURCE_GROUP is missing or invalid."
+            exit 1
+          fi
+          if [[ ! "$SQL_ADMIN_OBJECT_ID" =~ ^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$ || -z "$SQL_ADMIN_LOGIN" ]]; then
+            echo "::error::The SQL administrator identity secrets are missing or invalid."
+            exit 1
+          fi
+          args=(--resource-group "$AZURE_RESOURCE_GROUP" --name lavoisier-database
+            --template-file infra/data/database.bicep --mode Incremental
+            --parameters "sqlAdminObjectId=$SQL_ADMIN_OBJECT_ID" "sqlAdminLogin=$SQL_ADMIN_LOGIN")
+
+          if [[ "$OPERATION" == plan ]]; then
+            az deployment group what-if "${args[@]}" --result-format ResourceIdOnly
+            exit 0
+          fi
+          if [[ "$OPERATION" != apply ]]; then
+            echo "::error::Invalid deployment operation."
+            exit 1
+          fi
+
+          bash infra/cost/check-budget.sh
+          az deployment group create "${args[@]}" \
+            --query properties.outputs --output json
+          db_id=$(az deployment group show --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name lavoisier-database --query properties.outputs.databaseResourceId.value -o tsv)
+          server_id=$(az deployment group show --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name lavoisier-database --query properties.outputs.sqlServerResourceId.value -o tsv)
+          database=$(az rest --method get --url "https://management.azure.com${db_id}?api-version=2023-08-01" \
+            --query '{free:properties.useFreeLimit,exhaustion:properties.freeLimitExhaustionBehavior,backup:properties.requestedBackupStorageRedundancy,maxSize:properties.maxSizeBytes,sku:sku.name}' -o json)
+          server=$(az rest --method get --url "https://management.azure.com${server_id}?api-version=2023-08-01" \
+            --query '{network:properties.publicNetworkAccess}' -o json)
+          python3 - "$database" "$server" <<'PY'
+          import json
+          import sys
+
+          db, server = map(json.loads, sys.argv[1:3])
+          if (
+              db.get("free") is not True
+              or db.get("exhaustion") != "AutoPause"
+              or db.get("backup") != "Local"
+              or db.get("maxSize") != 34359738368
+              or db.get("sku") != "GP_S_Gen5"
+              or server.get("network") != "Disabled"
+          ):
+              sys.exit("Database free-tier or initial network configuration could not be verified. Do not proceed.")
+          print("Verified: free tier, auto-pause at exhaustion, 32 GiB maximum, local backups, public network disabled.")
+          PY
+          printf '%s\n' 'Verifying Entra-only authentication...'
+          entra_only=$(az rest --method get --url "https://management.azure.com${server_id}/azureADOnlyAuthentications/Default?api-version=2023-08-01" \
+            --query properties.azureADOnlyAuthentication -o tsv)
+          if [[ "$entra_only" != true ]]; then
+            echo "::error::Entra-only authentication was not verified."
+            exit 1
+          fi
+          echo 'Verified: Microsoft Entra-only SQL authentication.'
+
