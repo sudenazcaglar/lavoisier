@@ -21,4 +21,4 @@ The initial backend exposes `GET /health`. Product features will be developed in
 - GitHub deployment: use short-lived Azure authentication through OIDC instead of a long-lived Azure client secret. GitHub Actions checks do not require production credentials.
 - Generate a random session signing key for each deployment. The sample configuration contains no credentials. Do not send keys in chat or store them in source control.
 
-Azure resources, authentication and the public trial feature are not configured yet. Public sponsored AI trials will launch disabled and will be enabled only by the owner.
+Azure foundation and Foundry templates support manual plan/apply deployment. The backend model client uses Azure CLI authentication locally and the assigned managed identity in production. Inference is not exposed through a public route; access and usage controls must be implemented before enabling it. Public sponsored AI trials will launch disabled and will be enabled only by the owner.
