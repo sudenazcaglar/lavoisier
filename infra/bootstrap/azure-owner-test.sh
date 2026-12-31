@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run from the tracked repository in Azure Cloud Shell (Bash).
-# Only the two owner-approved metered requests may be submitted.
+# Only the explicitly approved initial or recovery requests may be submitted.
 (
   set -euo pipefail
   umask 077
@@ -17,7 +17,7 @@
     prepare_confirmation="PREPARE OWNER RECOVERY"
     shift
   elif (( $# < 1 || $# > 3 )); then
-    echo 'Usage: bash infra/bootstrap/azure-owner-test.sh /path/catalog.pdf [photo.jpg] [data.csv]' >&2
+    echo 'Usage: bash infra/bootstrap/azure-owner-test.sh /path/catalog.pdf [photo.jpg] [data.csv] | --recover' >&2
     exit 1
   fi
   files=("$@")
@@ -188,7 +188,7 @@ PY
     exit 0
   fi
 
-  # Grant only missing direct contributor permissions, and remove only the
+  # Grant only missing direct container permissions, and remove only the
   # uniquely named assignments this invocation attempted to create.
   for container in source-files catalog-media; do
     role="Storage Blob Data Contributor"
@@ -224,7 +224,8 @@ PY
     if [[ "$mode" == recover && "$container" == source-files ]]; then
       ready=0
       for attempt in {1..12}; do
-        if az storage blob list --auth-mode login --account-name "$storage" --container-name "$container"           --num-results 1 --only-show-errors --output none >/dev/null 2>&1; then
+        if az storage blob list --auth-mode login --account-name "$storage" --container-name "$container" \
+          --num-results 1 --only-show-errors --output none >/dev/null 2>&1; then
           ready=1
           break
         fi
@@ -290,6 +291,6 @@ finally:
     db.close()
 PY
   execute_attempted=1
-  # The Python command asks for the separate explicit RUN OWNER TEST confirmation.
+  # The selected Python command asks for separate explicit metered-call confirmation.
   "$py" -m "$module" --execute --resource-group "$group" "${rates[@]}" "${files[@]}"
 )
