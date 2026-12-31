@@ -87,6 +87,7 @@ class CatalogRequest:
     messages: list[dict[str, Any]] = field(repr=False)
     references: dict[str, SourceReference] = field(repr=False)
     max_completion_tokens: int = MAX_COMPLETION_TOKENS
+    product_limit: int = MAX_PRODUCTS
 
 
 @dataclass(frozen=True)
@@ -147,7 +148,9 @@ Preserve the source language for factual values and titles when appropriate.
 """
 
 
-def build_catalog_request(sources: list[PreparedSource]) -> CatalogRequest:
+def build_catalog_request(sources: list[PreparedSource], *, product_limit: int = MAX_PRODUCTS) -> CatalogRequest:
+    if type(product_limit) is not int or not 1 <= product_limit <= MAX_PRODUCTS:
+        raise SourceValidationError("A valid product allowance is required.")
     if not 1 <= len(sources) <= MAX_SOURCES or len({s.source_id for s in sources}) != len(sources):
         raise SourceValidationError("One to ten distinct sources are required for each extraction.")
     if sum(len(s.image or b"") for s in sources) > MAX_TOTAL_IMAGE_BYTES:
@@ -187,9 +190,9 @@ def build_catalog_request(sources: list[PreparedSource]) -> CatalogRequest:
                 raise SourceValidationError("Split the sources into smaller batches for catalog extraction.")
             content.append({"type": "text", "text": serialized})
     return CatalogRequest(messages=[
-        {"role": "system", "content": _SYSTEM},
+        {"role": "system", "content": _SYSTEM + f"\nCurrent extraction allowance: at most {product_limit} products. Set more_products=true if the source exceeds this allowance."},
         {"role": "user", "content": content},
-    ], references=references)
+    ], references=references, product_limit=product_limit)
 
 
 def _normalized(value: str) -> str:
@@ -290,8 +293,8 @@ def validate_catalog_response(request: CatalogRequest, response: CatalogResponse
     interpretation is correct. In particular visual observations, inferred
     categories, and generated descriptions remain proposals for human review.
     """
-    if response.more_products or len(response.products) > MAX_PRODUCTS:
-        raise CatalogValidationError("More than ten products were detected. Split the sources and try again.")
+    if response.more_products or len(response.products) > request.product_limit:
+        raise CatalogValidationError("The product count exceeds this extraction allowance. Split the sources and try again.")
     if response.notice is not None:
         _check_text(response.notice, 500)
     drafts = []
