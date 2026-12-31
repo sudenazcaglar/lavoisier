@@ -130,6 +130,18 @@ class PrivateStorage:
         self._put(key, data)
         return key
 
+    def get_layout(self, workspace_id: UUID, run_id: UUID, source_id: UUID) -> bytes:
+        """Read a previously saved immutable layout and verify its stored digest."""
+        key = layout_blob_key(workspace_id, run_id, source_id)
+        try:
+            props = self._blob.get_blob_client(container="source-files", blob=key).get_blob_properties()
+            digest = (props.metadata or {}).get("sha256")
+            return self._get(key, expected_size=props.size, expected_hash=digest)
+        except StorageError:
+            raise
+        except Exception:
+            raise StorageError("Saved PDF layout is unavailable.") from None
+
     def put_catalog_photo(self, workspace_id: UUID, run_id: UUID, source_id: UUID, normalized_jpeg: bytes) -> str:
         key = photo_blob_key(workspace_id, run_id, source_id)
         # The worker supplies the sanitized JPEG, never the original image.
