@@ -16,7 +16,7 @@ from azure.identity import AzureCliCredential, ManagedIdentityCredential
 from .config import Settings
 
 _API_VERSION = "2025-11-01"
-_SCOPE = "https://cognitiveservices.azure.com/.default"
+_SCOPE = "https://ai.azure.com/.default"
 MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_PDF_PAGES = 20
 
@@ -48,7 +48,7 @@ class ContentUnderstandingClient:
             if settings.environment == "production" else AzureCliCredential()
         )
         self._http = httpx.Client(
-            base_url=f"https://{account}.cognitiveservices.azure.com/contentunderstanding/",
+            base_url=f"https://{account}.services.ai.azure.com/contentunderstanding/",
             timeout=60.0, follow_redirects=False, transport=transport,
         )
 

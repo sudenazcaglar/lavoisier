@@ -82,9 +82,9 @@ import urllib.error
 import urllib.request
 import uuid
 
-endpoint = f"https://{sys.argv[1]}.cognitiveservices.azure.com"
+endpoint = f"https://{sys.argv[1]}.services.ai.azure.com"
 api_version = "2025-11-01"
-resource = "https://cognitiveservices.azure.com"
+resource = "https://ai.azure.com"
 def get_token(audience):
     return subprocess.check_output(
         ["az", "account", "get-access-token", "--resource", audience,
@@ -99,28 +99,14 @@ def request(path, token, content=None):
     with urllib.request.urlopen(req, timeout=45) as response:
         return response.status, json.load(response)
 
-# Verify access using a nonbillable analyzer metadata read. Only the selected
-# token audience is subsequently used for the single billable analyze call.
+# Confirm the verified Foundry endpoint and audience before the billable call.
+# A metadata request does not submit a document.
 analyzer = f"/contentunderstanding/analyzers/prebuilt-layout?api-version={api_version}"
-token = None
-for attempt in range(11):
-    for audience in (resource, "https://ai.azure.com"):
-        candidate = get_token(audience)
-        try:
-            request(analyzer, candidate)
-            token = candidate
-            resource = audience
-            break
-        except urllib.error.HTTPError as error:
-            if error.code not in (401, 403):
-                sys.exit(f"Analyzer metadata request failed: HTTP {error.code}.")
-    if token:
-        break
-    if attempt < 10:
-        print("Waiting for Content Understanding role propagation (30 seconds).", flush=True)
-        time.sleep(30)
-if not token:
-    sys.exit("Content Understanding access could not be verified (401/403). No analysis was submitted.")
+token = get_token(resource)
+try:
+    request(analyzer, token)
+except urllib.error.HTTPError as error:
+    sys.exit(f"Analyzer access failed: HTTP {error.code}. No analysis was submitted. If roles were just assigned, allow propagation before retrying.")
 print("PASS: analyzer access; token audience:", resource)
 
 # Generate an original, single-page PDF containing a small product catalog.

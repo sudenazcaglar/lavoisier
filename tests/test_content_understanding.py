@@ -12,7 +12,7 @@ _OPERATION = "ae2df219-6502-4fca-b274-b312cb57ba63"
 
 class Credential:
     def get_token(self, *scopes, **kwargs):
-        assert scopes == ("https://cognitiveservices.azure.com/.default",)
+        assert scopes == ("https://ai.azure.com/.default",)
         return AccessToken("test-token", 9999999999)
 
     def close(self):
@@ -28,7 +28,7 @@ class ContentUnderstandingTests(unittest.TestCase):
         requests = []
         def handler(request):
             requests.append(request)
-            self.assertEqual(request.url.host, "example.cognitiveservices.azure.com")
+            self.assertEqual(request.url.host, "example.services.ai.azure.com")
             self.assertEqual(request.headers["authorization"], "Bearer test-token")
             self.assertEqual(request.url.params["api-version"], "2025-11-01")
             if request.method == "POST":
