@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from uuid import UUID, uuid4, uuid5
 
-from .catalog_extraction import build_catalog_request
+from .catalog_extraction import CatalogValidationError, build_catalog_request
 from .catalog_generation import CatalogGenerationError, GenerationQuote, generate_catalog
 from .catalog_sources import SourceValidationError, attach_pdf_layout, prepare_source
 from .ingestion_data import ClaimedRun, IngestionDenied, SourceRecord
@@ -178,6 +178,9 @@ def process_ingestion(message: IngestionMessage, *, store, storage, ledger, mode
         raise
     except CatalogGenerationError:
         store.fail_run(job, "model_or_usage_uncertain")
+        raise
+    except CatalogValidationError:
+        store.fail_run(job, "catalog_validation_failed")
         raise
     except SourceValidationError:
         store.fail_run(job, "source_invalid")
