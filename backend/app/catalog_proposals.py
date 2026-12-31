@@ -124,7 +124,7 @@ def _identity(record, text):
         _valid(record.title,250) and _literal(record.title,text))
 
 
-def _scopes(request, record, others, *, within=None):
+def _scopes(request, record, others, *, within=None, explicit_markers=()):
     sections, issues = [], []
     if len(record.source_sections) > MAX_SECTIONS:
         issues.append("too_many_sections")
@@ -143,6 +143,15 @@ def _scopes(request, record, others, *, within=None):
                or (_valid(other.title,250) and _normalized(other.title) != _normalized(record.title)
                    and _literal(other.title,combined)) for other in others):
             issues.append("section_contains_other_product")
+            continue
+        # In v2, independently discovered labelled codes also protect source
+        # boundaries, even when the model omitted the neighboring products.
+        marked={_normalized(sku) for ref,sku,start,end in explicit_markers
+                if any(f.ref==ref and f.start<end and start<f.end for f in fragments)}
+        known={_normalized(sku) for sku in (record.sku, *(v.sku for v in getattr(record,"variants",()))) if sku}
+        other_codes=marked-known
+        if (record.sku and other_codes) or (not record.sku and len(other_codes)>1):
+            issues.append("section_contains_other_explicit_product_code")
             continue
         if within is not None and not all(any(f.ref==p.ref and p.start<=f.start and p.end>=f.end
                                              for p in within) for f in fragments):
@@ -365,14 +374,14 @@ def _process_fields(request, record, fragments, fields, evidence, *, prefix="", 
     return dict(title=title,sku=sku,category=category,description=description,price_amount=price,currency=code,attributes=attrs)
 
 
-def evaluate_proposal(request: CatalogRequest, proposal: CatalogProposal) -> CatalogDraft:
+def evaluate_proposal(request: CatalogRequest, proposal: CatalogProposal, *, explicit_markers=()) -> CatalogDraft:
     """Return safe drafts AND diagnostics, including candidates that cannot be saved."""
     # Model output is already bounded by the completion token limit; don't
     # process beyond the product quota and hard global limit.
     candidates=proposal.products[:MAX_PRODUCTS]
     scopes=[]
     for i,record in enumerate(candidates):
-        fragments,issues=_scopes(request,record,[p for j,p in enumerate(candidates) if i!=j])
+        fragments,issues=_scopes(request,record,[p for j,p in enumerate(candidates) if i!=j],explicit_markers=explicit_markers)
         scopes.append((fragments,issues))
     overlaps=set()
     for i,(a,_) in enumerate(scopes):
@@ -404,7 +413,7 @@ def evaluate_proposal(request: CatalogRequest, proposal: CatalogProposal) -> Cat
         variants=[]
         variant_scopes=[]
         for vi,v in enumerate(record.variants[:12]):
-            vf,vissues=_scopes(request,v,[other for j,other in enumerate(record.variants[:12]) if j!=vi],within=fragments)
+            vf,vissues=_scopes(request,v,[other for j,other in enumerate(record.variants[:12]) if j!=vi],within=fragments,explicit_markers=explicit_markers)
             variant_scopes.append((vf,vissues))
         variant_overlap=set()
         for vi,(a,_) in enumerate(variant_scopes):
