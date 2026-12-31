@@ -103,7 +103,8 @@ if json.load(sys.stdin) != {"free": True, "exhaustion": "AutoPause"}:
     fi
     if [[ "$network_attempted" == 1 ]]; then
       az sql server update --resource-group "$group" --name "$server" --enable-public-network false --output none || cleanup_failed=1
-      if [[ "$(az sql server show --resource-group "$group" --name "$server" --query publicNetworkAccess -o tsv)" != Disabled ]] ||\n         [[ "$(az sql server firewall-rule list --resource-group "$group" --server "$server" --query "length([?name=='$rule'])" -o tsv)" != 0 ]]; then
+      if [[ "$(az sql server show --resource-group "$group" --name "$server" --query publicNetworkAccess -o tsv)" != Disabled ]] ||
+         [[ "$(az sql server firewall-rule list --resource-group "$group" --server "$server" --query 'length(@)' -o tsv)" != 0 ]]; then
         cleanup_failed=1
       fi
     fi

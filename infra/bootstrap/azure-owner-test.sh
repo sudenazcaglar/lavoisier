@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run from the tracked repository in Azure Cloud Shell (Bash).
-# Only the explicitly approved initial or recovery requests may be submitted.
+# Only explicitly approved, bounded owner requests may be submitted.
 (
   set -euo pipefail
   umask 077
@@ -16,8 +16,13 @@
     module=backend.app.owner_recovery
     prepare_confirmation="PREPARE OWNER RECOVERY"
     shift
+  elif [[ "${1:-}" == --quality && $# == 1 ]]; then
+    mode=quality
+    module=backend.app.owner_quality
+    prepare_confirmation="PREPARE OWNER QUALITY"
+    shift
   elif (( $# < 1 || $# > 3 )); then
-    echo 'Usage: bash infra/bootstrap/azure-owner-test.sh /path/catalog.pdf [photo.jpg] [data.csv] | --recover' >&2
+    echo 'Usage: bash infra/bootstrap/azure-owner-test.sh /path/catalog.pdf [photo.jpg] [data.csv] | --recover | --quality' >&2
     exit 1
   fi
   files=("$@")
@@ -77,7 +82,7 @@
       az sql server update --resource-group "$group" --name "$server" \
         --enable-public-network false --only-show-errors --output none || failed=1
       if [[ "$(az sql server show --resource-group "$group" --name "$server" --query publicNetworkAccess -o tsv)" != Disabled ]] ||
-         [[ "$(az sql server firewall-rule list --resource-group "$group" --server "$server" --query "length([?name=='$rule'])" -o tsv)" != 0 ]]; then
+         [[ "$(az sql server firewall-rule list --resource-group "$group" --server "$server" --query 'length(@)' -o tsv)" != 0 ]]; then
         echo 'IMPORTANT: SQL network cleanup not confirmed; inspect the server immediately.' >&2
         failed=1
       fi
@@ -173,11 +178,17 @@ PY
   client_ip="$(curl -4 --fail --silent --show-error --max-time 10 https://api.ipify.org)"
   "$py" -c 'import ipaddress,sys; sys.exit(0 if ipaddress.IPv4Address(sys.argv[1]).is_global else 1)' "$client_ip"
   rule="lavoisier-owner-test-$(date +%s)-$$"
-  echo 'This uses existing Azure resources, with two temporary container-scoped owner roles'
+  containers=(source-files catalog-media)
+  if [[ "$mode" == quality ]]; then containers=(source-files); fi
+  echo "This uses existing Azure resources, with temporary container-scoped owner access on ${containers[*]}"
   echo 'and SQL access restricted to this Cloud Shell IPv4 address.'
   if [[ "$mode" == recover ]]; then
     echo 'Recovery: one additional generation request; total conservative AI upper estimate $0.077018.'
     echo 'Original files and saved PDF analysis are reused; new private proposal and validation records are stored.'
+  elif [[ "$mode" == quality ]]; then
+    echo 'Quality validation: one additional generation request; total conservative AI upper estimate $0.079224.'
+    echo 'Original files and saved PDF layout reused; private proposal and validation report stored; no new catalog media.'
+    echo 'Small Blob transactions/storage are separate.'
   else
     echo 'The AI ceiling is $0.10 (two requests); small Blob transactions/storage are separate.'
   fi
@@ -190,7 +201,7 @@ PY
 
   # Grant only missing direct container permissions, and remove only the
   # uniquely named assignments this invocation attempted to create.
-  for container in source-files catalog-media; do
+  for container in "${containers[@]}"; do
     role="Storage Blob Data Contributor"
     role_suffix=ba92f5b4-2d11-453d-a403-e96b0029c9fe
     role_definition="$(az role definition list --name "$role" --query '[0].id' -o tsv)"
@@ -216,7 +227,7 @@ PY
   # Confirm actual write and delete access BEFORE consuming the one-shot grant.
   # Only these uniquely named one-byte temporary blobs are touched.
   printf 'x' > "$work/probe"
-  for container in source-files catalog-media; do
+  for container in "${containers[@]}"; do
     probe="owner-test-preflight/$("$py" -c 'import uuid; print(uuid.uuid4())')"
     probe_index=${#probe_paths[@]}
     probe_paths+=("$probe")
@@ -261,7 +272,7 @@ try:
                     (SELECT COUNT(*) FROM dbo.schema_migrations WHERE version=3),
                     (SELECT COUNT(*) FROM app.workspaces WHERE id=?)""",str(WORKSPACE_ID))
                 result=tuple(cursor.fetchone())
-            if result!=(1,0,0,0,1,1 if sys.argv[1]=="recover" else 0):
+            if result!=(1,0,0,0,1,1 if sys.argv[1]!="initial" else 0):
                 raise SystemExit("Unexpected owner, policy, or existing test grant; no metered requests allowed.")
             print("PASS: SQL ready; no new allowance authorized; all trials remain disabled.")
             break
