@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from uuid import UUID, uuid4, uuid5
 
 from .catalog_extraction import CatalogValidationError, build_catalog_request
-from .catalog_generation import CatalogGenerationError, GenerationQuote, generate_catalog
+from .catalog_generation import CatalogGenerationError, GenerationArchive, GenerationQuote, generate_catalog
 from .catalog_sources import SourceValidationError, attach_pdf_layout, prepare_source
 from .ingestion_data import ClaimedRun, IngestionDenied, SourceRecord
 from .private_storage import IngestionMessage, StorageError
@@ -138,6 +138,7 @@ def process_ingestion(message: IngestionMessage, *, store, storage, ledger, mode
         raise IngestionDenied("The test workspace requires the approved owner test plan.")
     if generation_quote is None or pdf_quote is None:
         raise IngestionDenied("Ingestion pricing has not been approved.")
+    store.require_review_schema()
     job = store.claim(message.workspace_id, message.run_id)
     if job is None:
         return None
@@ -145,7 +146,6 @@ def process_ingestion(message: IngestionMessage, *, store, storage, ledger, mode
         if owner_test is not None and (job.grant_id != GRANT_ID or not 1 <= job.product_limit <= PRODUCT_CAP):
             raise IngestionDenied("The claimed test grant or product allowance is invalid.")
         prepared = []
-        photo_data = {}
         # Fully validate all originals before submitting any paid analysis.
         for record in job.sources:
             data = storage.get_source(job.workspace_id, record.source_id,
@@ -154,8 +154,6 @@ def process_ingestion(message: IngestionMessage, *, store, storage, ledger, mode
             if source.kind != record.kind or source.sha256 != record.sha256:
                 raise SourceValidationError("The source does not match its registered metadata.")
             prepared.append(source)
-            if source.image is not None:
-                photo_data[source.source_id] = source.image
         if owner_test is not None:
             owner_test.check_sources(prepared)
         resolved = [_analyze_pdf(job, s, quote=pdf_quote, ledger=ledger, documents=documents,
@@ -166,13 +164,11 @@ def process_ingestion(message: IngestionMessage, *, store, storage, ledger, mode
             owner_test.check_request(request)
         draft = generate_catalog(request, workspace_id=job.workspace_id, grant_id=job.grant_id,
                                  request_key=uuid5(job.run_id, "catalog-generation"),
-                                 ledger=ledger, model=model, approved_quote=generation_quote)
-        # Save only sanitized previews linked by the proposed photo evidence.
-        linked_photos = {e.source_id for item in draft.products for e in item.evidence
-                         if e.evidence_type == "visual_observation"}
-        keys = {sid: storage.put_catalog_photo(job.workspace_id, job.run_id, sid, photo_data[sid])
-                for sid in linked_photos if sid in photo_data}
-        return store.save_draft(job, draft, photo_keys=keys)
+                                 ledger=ledger, model=model, approved_quote=generation_quote,
+                                 archive=GenerationArchive(storage,job.workspace_id,job.run_id))
+        # Proposed photo associations are stored in review_payload; no public
+        # media link exists until an authorized user confirms the suggestion.
+        return store.save_draft(job,draft,photo_keys={})
     except QuotaDenied:
         store.fail_run(job, "quota_denied")
         raise

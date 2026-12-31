@@ -89,19 +89,22 @@ class ReconciliationTests(unittest.TestCase):
             reconcile_catalog_response(self.request, response(invalid))
 
     def test_metered_generation_reconciles_without_a_second_request(self):
-        from backend.app.catalog_generation import GenerationQuote, generate_catalog
-        from test_catalog_generation import Ledger, Model
-        p = candidate("Headset A", "S1:layout-1", "Headset A")
-        p["sku"] = "UNSUPPORTED"
-        r = response(p)
-        events = []
-        result = generate_catalog(self.request, workspace_id=uuid4(), grant_id=uuid4(), request_key=uuid4(),
-                                  ledger=Ledger(events), model=Model(events, result=r),
-                                  approved_quote=GenerationQuote(100, 100, 2000))
-        self.assertEqual(len(result.products), 1)
+        from backend.app.catalog_generation import GenerationArchive, GenerationQuote, generate_catalog
+        from backend.app.catalog_proposals import CatalogProposal
+        from test_catalog_generation import ArchiveStorage, Ledger, Model
+        p = dict(title="Headset A",sku="UNSUPPORTED",category=None,description=None,price_amount=None,currency=None,
+                 attributes=[],variants=[],source_sections=[dict(start_ref="S1:layout-1",end_ref="S1:layout-1",
+                     start_anchor="Headset A",end_anchor="Blue")],photo_matches=[],review_notes=[])
+        r=CatalogProposal.model_validate(dict(products=[p],more_products=False,notice=None))
+        events=[]; w=uuid4()
+        result=generate_catalog(self.request,workspace_id=w,grant_id=uuid4(),request_key=uuid4(),
+                                archive=GenerationArchive(ArchiveStorage(events),w,uuid4()),
+                                ledger=Ledger(events),model=Model(events,result=r),
+                                approved_quote=GenerationQuote(100,100,2000))
+        self.assertEqual(len(result.products),1)
         self.assertIsNone(result.products[0].product.sku)
-        self.assertEqual([e[0] for e in events], ["reserve", "generate", "finalize"])
-        self.assertEqual(events[2][1]["outcome"], "settled")
+        self.assertEqual([e[0] for e in events],["reserve","generate","archive_proposal","finalize","archive_validation"])
+        self.assertEqual(events[3][1]["outcome"],"settled")
 
     def test_variant_indices_repaired_and_visual_observation_stays_proposed(self):
         p = candidate("Headset A", "S1:layout-1", "Headset A")

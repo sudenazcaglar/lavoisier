@@ -95,6 +95,13 @@ class SqlIngestionStore:
     def __init__(self, database: SqlDatabase):
         self._db = database
 
+    def require_review_schema(self) -> None:
+        """Stop before metered processing if the review migration is missing."""
+        with self._db.session() as cursor:
+            cursor.execute("SELECT version FROM dbo.schema_migrations WHERE version=3")
+            if cursor.fetchone() is None:
+                raise IngestionDenied("Review migration 0003 is required before generating a catalog.")
+
     def create_run(self, workspace_id: UUID, grant_id: UUID, run_id: UUID, sources: tuple[SourceRecord, ...]) -> None:
         """Record the run before uploading; the queue cannot claim it yet."""
         _ids(workspace_id, grant_id, run_id)
@@ -255,11 +262,12 @@ class SqlIngestionStore:
                 product_id = uuid4()
                 cursor.execute("""
                     INSERT INTO app.products(workspace_id,id,ingestion_run_id,title,sku,category,description,
-                                             price_amount,currency,attributes_json,review_state,review_notes_json)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,'needs_review',?);
+                                             price_amount,currency,attributes_json,review_state,review_notes_json,review_payload_json)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,'needs_review',?,?);
                     """, workspace, str(product_id), run, product.title, product.sku, product.category, product.description,
                                Decimal(product.price_amount) if product.price_amount is not None else None, product.currency,
-                               _json({a.name: a.value for a in product.attributes}), _json(product.review_notes))
+                               _json({a.name: a.value for a in product.attributes}), _json(product.review_notes),
+                               _json(item.review_payload))
                 variant_ids = []
                 for variant in product.variants:
                     variant_id = uuid4()

@@ -35,6 +35,15 @@ def photo_blob_key(workspace_id: UUID, run_id: UUID, source_id: UUID) -> str:
     return f"workspaces/{workspace_id}/runs/{run_id}/sources/{source_id}/photo.jpg"
 
 
+def generation_record_key(workspace_id: UUID, run_id: UUID, kind: str) -> str:
+    if not isinstance(workspace_id, UUID) or not isinstance(run_id, UUID) or kind not in ("proposal","validation"):
+        raise StorageError("Invalid generation record identifier.")
+    return f"workspaces/{workspace_id}/runs/{run_id}/generation/{kind}.json"
+
+
+MAX_GENERATION_RECORD_BYTES = 2 * 1024 * 1024
+
+
 @dataclass(frozen=True)
 class IngestionMessage:
     workspace_id: UUID
@@ -141,6 +150,25 @@ class PrivateStorage:
             raise
         except Exception:
             raise StorageError("Saved PDF layout is unavailable.") from None
+
+    def put_generation_record(self, workspace_id: UUID, run_id: UUID, kind: str, data: bytes) -> str:
+        if not isinstance(data,bytes) or not 1 <= len(data) <= MAX_GENERATION_RECORD_BYTES:
+            raise StorageError("Generation record exceeds the private snapshot limit.")
+        key = generation_record_key(workspace_id,run_id,kind)
+        self._put(key,data)
+        return key
+
+    def get_generation_record(self, workspace_id: UUID, run_id: UUID, kind: str) -> bytes:
+        key = generation_record_key(workspace_id,run_id,kind)
+        try:
+            props = self._blob.get_blob_client(container="source-files",blob=key).get_blob_properties()
+            if not 1 <= props.size <= MAX_GENERATION_RECORD_BYTES:
+                raise StorageError("Invalid generation record size.")
+            return self._get(key,expected_size=props.size,expected_hash=(props.metadata or {}).get("sha256"))
+        except StorageError:
+            raise
+        except Exception:
+            raise StorageError("Private generation record is unavailable.") from None
 
     def put_catalog_photo(self, workspace_id: UUID, run_id: UUID, source_id: UUID, normalized_jpeg: bytes) -> str:
         key = photo_blob_key(workspace_id, run_id, source_id)

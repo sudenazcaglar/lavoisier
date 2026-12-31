@@ -45,7 +45,7 @@ class RecoveryTests(unittest.TestCase):
         result=complete_recovery(self.job,self.records,request,photos,store=self.store,storage=self.storage,
                                  ledger=Ledger(self.events), model=Model(self.events,product("S1:layout-1")),plan=self.plan)
         self.assertEqual(len(result),1)
-        self.assertEqual(self.events,["cached_layout","reserve_catalog_generation","generate","settled","saved"])
+        self.assertEqual(self.events,["cached_layout","reserve_catalog_generation","generate","archive_proposal","settled","archive_validation","saved"])
         with self.assertRaises(IngestionDenied):
             complete_recovery(None,self.records,request,photos,store=self.store,storage=self.storage,
                               ledger=Ledger(self.events),model=Model(self.events),plan=self.plan)
