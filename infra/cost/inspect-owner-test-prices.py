@@ -1,50 +1,57 @@
-"""Read-only Azure public retail pricing lookup; never authorizes AI spending.
-
-Print candidates for manual verification of the exact meters and billing units.
-Retail prices are not necessarily the subscription's negotiated invoice rates.
-"""
+"""Read the three exact Sweden Central retail meters without authorizing spending."""
 import json
 import urllib.parse
 import urllib.request
+from decimal import Decimal
 
-REGION = "swedencentral"
 BASE = "https://prices.azure.com/api/retail/prices"
-seen = set()
-rows = []
-for condition in (
-    "serviceName eq 'Cognitive Services'",
-    "contains(productName, 'Content Understanding')",
-):
+METERS = (
+    ("Azure OpenAI", "gpt 4.1 mini Inp glbl"),
+    ("Azure OpenAI", "gpt 4.1 mini Outp glbl"),
+    ("Azure Content Understanding", "Doc Content Extraction Standard"),
+)
+results = []
+for product, sku in METERS:
+    product_filter = ("contains(productName, 'Content Understanding')" if product == "Azure Content Understanding"
+                      else f"productName eq '{product}'")
     query = {
         "api-version": "2023-01-01-preview",
         "currencyCode": "'USD'",
-        "$filter": f"armRegionName eq '{REGION}' and priceType eq 'Consumption' and ({condition})",
+        "$filter": (
+            f"armRegionName eq 'swedencentral' and priceType eq 'Consumption' "
+            f"and {product_filter} and skuName eq '{sku}'"
+        ),
     }
     url = BASE + "?" + urllib.parse.urlencode(query)
-    for _ in range(50):
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "https" or parsed.netloc != "prices.azure.com":
+    candidates = []
+    for _ in range(20):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "https" or parts.netloc != "prices.azure.com":
             raise SystemExit("Unexpected retail price pagination host.")
         with urllib.request.urlopen(url, timeout=30) as response:
             page = json.load(response)
         for item in page.get("Items", []):
-            names = " ".join(str(item.get(k, "")) for k in ("productName", "skuName", "meterName")).lower()
-            compact = names.replace("-", "").replace(" ", "").replace(".", "")
-            model_match = "gpt41mini" in compact and "global" in compact and "batch" not in compact
-            document_match = "contentunderstanding" in compact and "document" in names
-            if not (model_match or document_match):
-                continue
-            key = (item.get("meterId"), item.get("skuId"), item.get("effectiveStartDate"), item.get("tierMinimumUnits"))
-            if key in seen:
-                continue
-            seen.add(key)
-            rows.append({k: item.get(k) for k in ("productName", "skuName", "meterName", "unitOfMeasure",
-                                                  "retailPrice", "currencyCode", "effectiveStartDate", "tierMinimumUnits")})
+            if (
+                item.get("armRegionName") == "swedencentral"
+                and item.get("skuName") == sku
+                and item.get("currencyCode") == "USD"
+                and item.get("unitOfMeasure") == "1K"
+                and item.get("tierMinimumUnits") == 0
+                and Decimal(str(item.get("retailPrice", 0))) > 0
+            ):
+                candidates.append(item)
         url = page.get("NextPageLink")
         if not url:
             break
     else:
-        raise SystemExit("Price lookup page limit reached; do not infer missing rates.")
-print(json.dumps(rows, indent=2, ensure_ascii=False))
-if not rows:
-    print("No matching retail meters returned; verify pricing in Azure before enabling the test.")
+        raise SystemExit("Price lookup page limit reached.")
+    # Do not infer a missing or ambiguous price from a different meter.
+    if not candidates:
+        raise SystemExit(f"Missing exact meter: {sku}. Verify before spending.")
+    latest_date = max(item.get("effectiveStartDate", "") for item in candidates)
+    current = [item for item in candidates if item.get("effectiveStartDate", "") == latest_date]
+    if len({Decimal(str(item["retailPrice"])) for item in current}) != 1:
+        raise SystemExit(f"Ambiguous current rate for {sku}. Verify before spending.")
+    results.append({k: current[0].get(k) for k in ("productName", "skuName", "meterName", "unitOfMeasure",
+                                                 "retailPrice", "currencyCode", "effectiveStartDate")})
+print(json.dumps(results, indent=2))
