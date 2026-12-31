@@ -35,3 +35,4 @@ jobs:
           az bicep build --file infra/ai/foundry.bicep --stdout > /dev/null
           bash -n infra/cost/check-budget.sh
           bash -n infra/bootstrap/azure-foundry-access.sh
+          bash -n infra/bootstrap/azure-content-understanding-access.sh
