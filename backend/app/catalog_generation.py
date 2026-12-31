@@ -10,7 +10,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from .catalog_extraction import (
-    CatalogDraft, CatalogRequest, CatalogResponse, validate_catalog_response,
+    CatalogDraft, CatalogRequest, CatalogResponse, reconcile_catalog_response,
 )
 
 _MICROUSD_DIVISOR = 1_000_000
@@ -106,4 +106,4 @@ def generate_catalog(
     except Exception:
         raise CatalogGenerationError("Generation completed but usage reconciliation failed; do not retry.") from None
     # Evidence validation can reject the result, but never erase its cost.
-    return validate_catalog_response(request, result)
+    return reconcile_catalog_response(request, result)
