@@ -3,6 +3,9 @@
 import os
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
+from uuid import UUID
+import re
 
 from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -22,6 +25,10 @@ class Settings(BaseSettings):
     github_oauth_client_secret: SecretStr | None = None
     email_api_key: SecretStr | None = None
     azure_search_api_key: SecretStr | None = None
+    azure_openai_endpoint: str | None = None
+    azure_runtime_client_id: UUID | None = None
+    azure_generation_deployment: str = 'catalog-generation'
+    azure_embedding_deployment: str = 'catalog-embedding'
 
     @model_validator(mode="after")
     def validate_configuration(self) -> "Settings":
@@ -32,6 +39,21 @@ class Settings(BaseSettings):
                 raise ValueError("The session signing key must contain at least 32 bytes.")
         if bool(self.github_oauth_client_id) != bool(self.github_oauth_client_secret):
             raise ValueError("GitHub OAuth requires both a client ID and a client secret.")
+        if self.azure_openai_endpoint is not None:
+            parsed = urlsplit(self.azure_openai_endpoint)
+            if (
+                parsed.scheme != "https"
+                or not re.fullmatch(r"[a-z0-9-]+\.openai\.azure\.com", parsed.netloc)
+                or parsed.path not in ("", "/")
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError("Azure OpenAI requires an HTTPS Azure resource endpoint.")
+            if self.environment == "production" and self.azure_runtime_client_id is None:
+                raise ValueError("The Azure runtime managed identity client ID is required.")
+        for deployment in (self.azure_generation_deployment, self.azure_embedding_deployment):
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", deployment):
+                raise ValueError("Invalid Azure model deployment name.")
         return self
 
 
