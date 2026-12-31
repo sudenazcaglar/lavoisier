@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     email_api_key: SecretStr | None = None
     azure_search_api_key: SecretStr | None = None
     azure_openai_endpoint: str | None = None
+    azure_sql_server: str | None = None
+    azure_sql_database: str = "lavoisier"
+    azure_storage_account: str | None = None
     azure_runtime_client_id: UUID | None = None
     azure_generation_deployment: str = 'catalog-generation'
     azure_embedding_deployment: str = 'catalog-embedding'
@@ -49,8 +52,14 @@ class Settings(BaseSettings):
                 or parsed.fragment
             ):
                 raise ValueError("Azure OpenAI requires an HTTPS Azure resource endpoint.")
-            if self.environment == "production" and self.azure_runtime_client_id is None:
-                raise ValueError("The Azure runtime managed identity client ID is required.")
+        if self.azure_sql_server is not None and not re.fullmatch(r"[a-z0-9-]+\.database\.windows\.net", self.azure_sql_server):
+            raise ValueError("Azure SQL requires a resource server hostname.")
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}", self.azure_sql_database):
+            raise ValueError("Invalid Azure SQL database name.")
+        if self.azure_storage_account is not None and not re.fullmatch(r"[a-z0-9]{3,24}", self.azure_storage_account):
+            raise ValueError("Invalid Azure Storage account name.")
+        if self.environment == "production" and any((self.azure_openai_endpoint, self.azure_sql_server, self.azure_storage_account)) and self.azure_runtime_client_id is None:
+            raise ValueError("The Azure runtime managed identity client ID is required.")
         for deployment in (self.azure_generation_deployment, self.azure_embedding_deployment):
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", deployment):
                 raise ValueError("Invalid Azure model deployment name.")
