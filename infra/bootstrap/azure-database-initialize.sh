@@ -10,9 +10,13 @@
     echo 'Invalid resource group or missing 0001_initial.sql.' >&2
     exit 1
   fi
-  if [[ "$(sha256sum "$migration" | cut -d ' ' -f 1)" != "e5da70fd017316681af85b5f9196c364afaee4c2c49cdea7d17461599a054d9f" ]]; then
+  if [[ "$(sha256sum "$migration" | cut -d ' ' -f 1)" != "d911e3c25bfbddabc416f0663e5c632a267af49a07d5439367c82bcf432338ec" ]]; then
     echo 'Migration checksum mismatch. Download the exact migration from GitHub.' >&2
     exit 1
+  fi
+  # Cloud Shell includes ODBC sqlcmd, but some images omit it from PATH.
+  if ! command -v sqlcmd >/dev/null; then
+    export PATH="$PATH:/opt/mssql-tools18/bin:/opt/mssql-tools/bin"
   fi
   if ! command -v sqlcmd >/dev/null; then
     echo 'sqlcmd is required. Run in Azure Cloud Shell (Bash).' >&2

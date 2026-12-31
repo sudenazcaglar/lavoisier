@@ -1,6 +1,14 @@
 -- Initial Lavoisier schema. Azure SQL Database. No demo rows or paid calls.
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
+-- Filtered unique indexes require these options on every DDL/DML session.
+SET QUOTED_IDENTIFIER ON;
+SET ANSI_NULLS ON;
+SET ANSI_PADDING ON;
+SET ANSI_WARNINGS ON;
+SET ARITHABORT ON;
+SET CONCAT_NULL_YIELDS_NULL ON;
+SET NUMERIC_ROUNDABORT OFF;
 BEGIN TRY
     BEGIN TRANSACTION;
     DECLARE @migration_lock int;
