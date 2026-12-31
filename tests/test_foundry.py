@@ -18,7 +18,7 @@ class Color(BaseModel):
 
 class Credential:
     def get_token(self, *scopes, **kwargs):
-        assert scopes == ("https://cognitiveservices.azure.com/.default",)
+        assert scopes == ("https://ai.azure.com/.default",)
         return AccessToken("test-token", 9999999999)
 
     def close(self):

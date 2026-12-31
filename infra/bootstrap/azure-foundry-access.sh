@@ -88,7 +88,7 @@ def invoke(path, payload, allow_propagation=False):
     for attempt in range(attempts):
         token = subprocess.check_output(
             ["az", "account", "get-access-token", "--resource",
-             "https://cognitiveservices.azure.com", "--query", "accessToken", "-o", "tsv"],
+             "https://ai.azure.com", "--query", "accessToken", "-o", "tsv"],
             text=True,
         ).strip()
         request = urllib.request.Request(
@@ -101,11 +101,22 @@ def invoke(path, payload, allow_propagation=False):
             with urllib.request.urlopen(request, timeout=45) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
-            if error.code in (401, 403) and attempt + 1 < attempts:
+            # Only print a safe provider code, never the token or response body.
+            try:
+                detail = json.loads(error.read(4096)).get("error", {})
+                provider_code = str(detail.get("code", "unknown"))
+                if not provider_code.isascii() or not provider_code.replace("_", "").replace("-", "").isalnum() or len(provider_code) > 80:
+                    provider_code = "unknown"
+                message = str(detail.get("message", "")).lower()
+            except (ValueError, AttributeError, TypeError):
+                provider_code, message = "unknown", ""
+            audience_error = "audience" in message or "token scope" in message
+            if error.code in (401, 403) and not audience_error and attempt + 1 < attempts:
                 print("Waiting for inference role propagation (30 seconds).", flush=True)
                 time.sleep(30)
                 continue
-            sys.exit(f"Foundry {path} failed: HTTP {error.code}. No automatic billing retries.")
+            hint = " Check the token audience." if audience_error else ""
+            sys.exit(f"Foundry {path} failed: HTTP {error.code} ({provider_code}).{hint} No automatic billing retries.")
         except urllib.error.URLError:
             sys.exit(f"Foundry {path} connection failed. No automatic retries.")
 

@@ -16,7 +16,8 @@ from pydantic import BaseModel, ValidationError
 from .config import Settings
 
 T = TypeVar("T", bound=BaseModel)
-_SCOPE = "https://cognitiveservices.azure.com/.default"
+# Verified against the Lavoisier Foundry account using Entra ID.
+_SCOPE = "https://ai.azure.com/.default"
 EMBEDDING_DIMENSIONS = 1536
 
 
