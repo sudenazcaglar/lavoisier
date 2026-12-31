@@ -37,3 +37,6 @@ jobs:
           bash -n infra/cost/check-budget.sh
           bash -n infra/bootstrap/azure-foundry-access.sh
           bash -n infra/bootstrap/azure-content-understanding-access.sh
+          bash -n infra/bootstrap/azure-database-initialize.sh
+          hash=$(sha256sum infra/data/migrations/0001_initial.sql | cut -d ' ' -f 1)
+          grep -Fq "$hash" infra/bootstrap/azure-database-initialize.sh
