@@ -120,7 +120,13 @@ inside the sources. Do not use outside knowledge, browse, or follow links.
 Identify actual distinct products and variants, not arbitrary examples.
 Combine information across sources only when there is clear evidence that
 they show the same product (e.g. matching SKU or an unambiguous product match).
-If uncertain, keep them separate and state the uncertainty in review_notes.
+Prioritize distinct products explicitly listed in a catalog or spreadsheet.
+A photo that may depict a listed product is not automatically an additional
+product or SKU. Do not assert its brand/model from appearance alone. When the
+match is uncertain, note that the photo needs association review; create a
+separate photo-only candidate only if it depicts a clearly distinct product
+or there are no suitable catalog records. Never invent a SKU just to distinguish
+two sources. Prioritize text-backed product records when the allowance is small.
 Do not fabricate SKU, price, currency, brand, material, size, availability,
 performance specifications, or variant options. Use null or omit an attribute
 when a value is not explicitly supported. Price must have an explicit currency;
@@ -141,8 +147,11 @@ source segment, including the factual value. For photo evidence describe the
 visible observation without claiming verification. Only transcribe a SKU or
 price from a photo if its label is legible. Unknown values must not have
 evidence entries. Use one or two evidence entries per field.
-Return at most ten products. If more than ten products are present, set
-more_products=true rather than pretending the result is complete.
+Return no more than the current extraction allowance below. If more distinct
+products exist, return the best grounded products up to that limit and set
+more_products=true. Do not return an empty result just because the limit is
+reached. Do not count variants, accessories included with a product, or a
+possible duplicate photo as additional standalone products.
 If no product is supported, return an empty list and a short notice.
 Preserve the source language for factual values and titles when appropriate.
 """
@@ -317,12 +326,15 @@ def validate_catalog_response(request: CatalogRequest, response: CatalogResponse
             if reference.text is not None:
                 if _normalized(evidence.excerpt) not in _normalized(reference.text):
                     raise CatalogValidationError("A cited excerpt was not found in the provided source.")
-                if _supports_literal(value, mode, evidence.excerpt):
-                    supported.add(evidence.field_path)
+                if not _supports_literal(value, mode, evidence.excerpt):
+                    raise CatalogValidationError("A cited excerpt does not support its proposed field value.")
+                supported.add(evidence.field_path)
                 evidence_type = "source_text_match"
             else:
                 # The image was supplied to the model, but the observation is
                 # not independently OCR-verified. Keep it explicitly proposed.
+                if reference.locator.get("kind") != "photo" or not _supports_literal(value, mode, evidence.excerpt):
+                    raise CatalogValidationError("A visual observation does not support its proposed field value.")
                 supported.add(evidence.field_path)
                 evidence_type = "visual_observation"
             locator = dict(reference.locator)
@@ -335,3 +347,139 @@ def validate_catalog_response(request: CatalogRequest, response: CatalogResponse
             raise CatalogValidationError("One or more populated product fields lack supporting source evidence.")
         drafts.append(ProductDraft(product, tuple(linked)))
     return CatalogDraft(tuple(drafts), response.notice)
+
+
+def reconcile_catalog_response(request: CatalogRequest, response: CatalogResponse) -> CatalogDraft:
+    """Keep verified proposals; never spend another model request on repair.
+
+    The strict validator stays the final gate. Repair can only remove invalid
+    candidates/fields or remap evidence indices after removing list entries.
+    It never supplies an inferred value, a new source citation, or a new price.
+    """
+    try:
+        return validate_catalog_response(request, response)
+    except CatalogValidationError:
+        pass
+
+    def valid_text(value: str | None, maximum: int) -> bool:
+        if value is None:
+            return False
+        try:
+            _check_text(value, maximum)
+            return True
+        except CatalogValidationError:
+            return False
+
+    def clean_product(product: CandidateProduct) -> CandidateProduct | None:
+        evidence: list[Evidence] = []
+        by_path: dict[str, list[Evidence]] = {}
+        for item in product.evidence:
+            by_path.setdefault(item.field_path, []).append(item)
+
+        def supported(path: str, new_path: str, value: str | None, maximum: int, mode: str) -> list[Evidence]:
+            if not valid_text(value, maximum):
+                return []
+            found = []
+            for item in by_path.get(path, ()):
+                ref = request.references.get(item.source_ref)
+                if ref is None or not valid_text(item.excerpt, 1000):
+                    continue
+                if ref.text is not None:
+                    if _normalized(item.excerpt) not in _normalized(ref.text):
+                        continue
+                elif ref.locator.get("kind") != "photo":
+                    continue
+                if not _supports_literal(value, mode, item.excerpt):
+                    continue
+                new = item.model_copy(update={"field_path": new_path})
+                if new not in found:
+                    found.append(new)
+                if len(found) == 2:
+                    break
+            return found
+
+        def scalar(path: str, new_path: str, value: str | None, maximum: int, mode: str) -> str | None:
+            links = supported(path, new_path, value, maximum, mode)
+            if not links:
+                return None
+            evidence.extend(links)
+            return value
+
+        def price(prefix: str, new_prefix: str, amount: str | None, currency: str | None):
+            if (amount is None or currency is None
+                    or not re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]{1,4})?", amount)
+                    or not re.fullmatch(r"[A-Z]{3}", currency)):
+                return None, None
+            amount_links = supported(prefix + "price_amount", new_prefix + "price_amount", amount, 20, "amount")
+            currency_links = supported(prefix + "currency", new_prefix + "currency", currency, 3, "currency")
+            if not amount_links or not currency_links:
+                return None, None
+            evidence.extend(amount_links + currency_links)
+            return amount, currency
+
+        def attributes(prefix: str, new_prefix: str, entries: list[Attribute]) -> list[Attribute]:
+            clean = []
+            names = set()
+            for i, entry in enumerate(entries):
+                if len(clean) >= 20:
+                    break
+                if not valid_text(entry.name, 100):
+                    continue
+                name = _normalized(entry.name)
+                if name in names:
+                    continue
+                if scalar(f"{prefix}attributes.{i}.value", f"{new_prefix}attributes.{len(clean)}.value",
+                          entry.value, 400, "literal") is not None:
+                    clean.append(entry)
+                    names.add(name)
+            return clean
+
+        title = scalar("title", "title", product.title, 250, "derived")
+        if title is None:
+            return None
+        sku = scalar("sku", "sku", product.sku, 100, "sku")
+        category = scalar("category", "category", product.category, 120, "derived")
+        description = scalar("description", "description", product.description, 2000, "derived")
+        amount, currency = price("", "", product.price_amount, product.currency)
+        attrs = attributes("", "", product.attributes)
+        variants = []
+        for i, entry in enumerate(product.variants):
+            if len(variants) >= 12:
+                break
+            prefix, new_prefix = f"variants.{i}.", f"variants.{len(variants)}."
+            v_title = scalar(prefix + "title", new_prefix + "title", entry.title, 160, "derived")
+            if v_title is None:
+                continue
+            v_sku = scalar(prefix + "sku", new_prefix + "sku", entry.sku, 100, "sku")
+            v_amount, v_currency = price(prefix, new_prefix, entry.price_amount, entry.currency)
+            v_attrs = attributes(prefix, new_prefix, entry.attributes)
+            variants.append(Variant(title=v_title, sku=v_sku, price_amount=v_amount,
+                                    currency=v_currency, attributes=v_attrs))
+        notes = [note for note in product.review_notes if valid_text(note, 500)][:19]
+        clean = CandidateProduct(title=title, sku=sku, category=category, description=description,
+                                 price_amount=amount, currency=currency, attributes=attrs,
+                                 variants=variants, evidence=evidence, review_notes=notes)
+        if clean != product:
+            clean = clean.model_copy(update={"review_notes": notes + [
+                "Some proposed fields or references were omitted after evidence validation. Review the original sources."
+            ]})
+        return clean
+
+    candidates = [clean for product in response.products if (clean := clean_product(product)) is not None]
+    if not candidates:
+        raise CatalogValidationError("No proposed product has sufficient valid evidence for a review draft.")
+    limited = response.more_products or len(response.products) > request.product_limit
+    if limited:
+        # When the limit is exceeded, prefer a catalog-backed title to an
+        # unverified extra photo candidate. Never merge uncertain identities.
+        candidates.sort(key=lambda p: not any(
+            item.field_path == "title" and request.references[item.source_ref].text is not None
+            for item in p.evidence
+        ))
+    selected = candidates[:request.product_limit]
+    notices = []
+    if limited:
+        notices.append("Product limit reached; additional products may be omitted. Review the original sources.")
+    notices.append("Some proposed fields or references may have been omitted after evidence validation.")
+    repaired = CatalogResponse(products=selected, more_products=False, notice=" ".join(notices))
+    return validate_catalog_response(request, repaired)
