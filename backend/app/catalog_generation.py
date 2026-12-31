@@ -15,6 +15,7 @@ from .catalog_extraction import (
     CatalogDraft, CatalogRequest, CatalogValidationError,
 )
 from .catalog_proposals import CatalogProposal, SCHEMA_VERSION, evaluate_proposal
+from .catalog_coverage import COVERAGE_VALIDATOR_VERSION, evaluate_with_coverage
 
 _MICROUSD_DIVISOR = 1_000_000
 
@@ -88,7 +89,7 @@ class GenerationArchive:
 
     def save_proposal(self, request, result, usage, request_key, deployment):
         self.storage.put_generation_record(self.workspace_id,self.run_id,"proposal",_json_bytes({
-            "schema_version":SCHEMA_VERSION,"request_key":str(request_key),
+            "schema_version":SCHEMA_VERSION,"validator_version":COVERAGE_VALIDATOR_VERSION,"request_key":str(request_key),
             "deployment":deployment,"model":getattr(usage,"model_id",None),
             "product_limit":request.product_limit,"references":_manifest(request),
             "usage":{"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens},
@@ -99,7 +100,7 @@ class GenerationArchive:
         self.storage.put_generation_record(self.workspace_id,self.run_id,"validation",_json_bytes(report))
 
 
-def replay_proposal(snapshot: bytes, request: CatalogRequest) -> CatalogDraft:
+def replay_proposal(snapshot: bytes, request: CatalogRequest, *, use_current_validator: bool = False) -> CatalogDraft:
     """Re-evaluate a saved proposal offline against the identical source manifest."""
     if not isinstance(snapshot,bytes) or not 1 <= len(snapshot) <= 2*1024*1024:
         raise CatalogValidationError("Invalid saved proposal size.")
@@ -111,6 +112,14 @@ def replay_proposal(snapshot: bytes, request: CatalogRequest) -> CatalogDraft:
         proposal=CatalogProposal.model_validate(saved["proposal"])
     except (ValueError,KeyError,TypeError):
         raise CatalogValidationError("Saved proposal does not match the original input references.") from None
+    # Existing immutable snapshots without an explicit validator version
+    # replay under their original rules. Upgraded offline comparison must
+    # be expressly requested; no archived report is rewritten.
+    version=saved.get("validator_version",1)
+    if type(version) is not int or version not in (1,COVERAGE_VALIDATOR_VERSION):
+        raise CatalogValidationError("Unsupported saved validator version.")
+    if use_current_validator or version==COVERAGE_VALIDATOR_VERSION:
+        return evaluate_with_coverage(request,proposal)
     return evaluate_proposal(request,proposal)
 
 def generate_catalog(
@@ -170,10 +179,10 @@ def generate_catalog(
     # Reconciliation is entirely local; save the diagnostics before returning
     # a draft, including the reason if an unsupported candidate was omitted.
     try:
-        draft=evaluate_proposal(request,result)
+        draft=evaluate_with_coverage(request,result)
     except Exception:
         try:
-            archive.save_validation({"schema_version":SCHEMA_VERSION,"error_code":"validation_failed"})
+            archive.save_validation({"schema_version":SCHEMA_VERSION,"version":COVERAGE_VALIDATOR_VERSION,"error_code":"validation_failed"})
         except Exception:
             pass
         raise CatalogValidationError("Local validation failed; replay the saved proposal.") from None
