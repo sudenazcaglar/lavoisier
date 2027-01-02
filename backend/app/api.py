@@ -113,8 +113,10 @@ class AuthThrottle:
     """Small per-process, bounded auth request limiter; durable OTP attempts
     and grant uniqueness remain in SQL. No trust in client-supplied IP headers.
     """
-    def __init__(self, *, clock=time.monotonic):
+    def __init__(self, *, clock=time.monotonic, total_limit=120, peer_limit=15):
         self._clock=clock
+        self._total_limit=total_limit
+        self._peer_limit=peer_limit
         self._lock=Lock()
         self._window=-1
         self._total=0
@@ -127,7 +129,7 @@ class AuthThrottle:
                 self._window=window
                 self._total=0
                 self._peers.clear()
-            if self._total>=120 or self._peers.get(peer,0)>=15:
+            if self._total>=self._total_limit or self._peers.get(peer,0)>=self._peer_limit:
                 raise HTTPException(429,"Too many access attempts. Try again shortly.")
             self._total+=1
             self._peers[peer]=self._peers.get(peer,0)+1
@@ -198,7 +200,8 @@ def verify_email(body:CodeInput,request:Request,response:Response,svc=Depends(se
 def session_info(request:Request,session=Depends(identity),svc=Depends(services)):
     return {"workspace_id":str(session.workspace_id),"kind":session.kind,
             "ingestion_enabled":bool(request.app.state.settings.hosted_ingestion_enabled and svc.ingestion and svc.storage),
-            "email_enabled":svc.email_sender is not None,"showrooms_enabled":svc.showrooms is not None}
+            "email_enabled":svc.email_sender is not None,"showrooms_enabled":svc.showrooms is not None,
+            "sharing_enabled":bool(request.app.state.settings.public_showrooms_enabled and svc.showrooms)}
 
 
 @router.post("/access/logout",dependencies=[Depends(require_origin)])
@@ -381,3 +384,81 @@ def showroom_release_photo(room_id:UUID,release_id:UUID,item_id:UUID,index:int,s
 @router.get("/showrooms/{room_id}/preview/items/{product_id}/photos/{index}")
 def showroom_preview_photo(room_id:UUID,product_id:UUID,index:int,session=Depends(identity),store=Depends(showroom_service)):
     return Response(store.preview_photo(session.workspace_id,room_id,product_id,index),media_type="image/jpeg")
+
+
+class SharingInput(Input):
+    release_id: UUID
+    days: int = Field(default=7, ge=1, le=30, strict=True)
+
+
+class InquiryItem(Input):
+    item_id: UUID
+    quantity: int = Field(ge=1, le=1000, strict=True)
+
+
+class InquiryInput(Input):
+    request_id: UUID
+    release_id: UUID
+    name: StrictStr = Field(min_length=1,max_length=160)
+    email: StrictStr = Field(min_length=1,max_length=254)
+    company: StrictStr | None = Field(default=None,max_length=160)
+    message: StrictStr | None = Field(default=None,max_length=2000)
+    consent: bool = Field(strict=True)
+    items: list[InquiryItem] = Field(min_length=1,max_length=10)
+
+
+def require_sharing(request: Request):
+    if not request.app.state.settings.public_showrooms_enabled:
+        raise HTTPException(404, "Showroom not available.")
+
+
+def visitor_limit(request: Request):
+    require_sharing(request)
+    request.app.state.visitor_throttle.check(request.client.host if request.client else "unknown")
+
+
+def inquiry_limit(request: Request):
+    require_sharing(request)
+    if not request.app.state.settings.public_inquiries_enabled:
+        raise HTTPException(404, "Requests are not available.")
+    request.app.state.inquiry_throttle.check(request.client.host if request.client else "unknown")
+
+
+@router.get("/showrooms/{room_id}/sharing",dependencies=[Depends(require_sharing)])
+def sharing_status(room_id:UUID,session=Depends(identity),store=Depends(showroom_service)):
+    return store.sharing_status(session.workspace_id,room_id)
+
+
+@router.post("/showrooms/{room_id}/sharing",dependencies=[Depends(require_origin),Depends(require_sharing)])
+def create_sharing(room_id:UUID,body:SharingInput,session=Depends(identity),store=Depends(showroom_service)):
+    return store.set_sharing(session.workspace_id,room_id,body.release_id,body.days)
+
+
+@router.delete("/showrooms/{room_id}/sharing",dependencies=[Depends(require_origin)])
+def revoke_sharing(room_id:UUID,session=Depends(identity),store=Depends(showroom_service)):
+    # Revocation remains available even while the global public gate is closed.
+    return store.set_sharing(session.workspace_id,room_id,None)
+
+
+@router.get("/showrooms/{room_id}/inquiries")
+def room_inquiries(room_id:UUID,session=Depends(identity),store=Depends(showroom_service)):
+    return store.list_inquiries(session.workspace_id,room_id)
+
+
+@router.get("/public/showrooms/{slug}",dependencies=[Depends(visitor_limit)])
+def public_showroom(slug:str,request:Request,store=Depends(showroom_service)):
+    return {**store.public_release(slug),"inquiries_enabled":request.app.state.settings.public_inquiries_enabled}
+
+
+@router.get("/public/showrooms/{slug}/items/{item_id}/photos/{index}",dependencies=[Depends(visitor_limit)])
+def public_showroom_photo(slug:str,item_id:UUID,index:int,store=Depends(showroom_service)):
+    return Response(store.public_photo(slug,item_id,index),media_type="image/jpeg")
+
+
+@router.post("/public/showrooms/{slug}/inquiries",status_code=201,
+             dependencies=[Depends(inquiry_limit),Depends(require_origin)])
+def public_inquiry(slug:str,body:InquiryInput,store=Depends(showroom_service)):
+    if not body.consent:
+        raise HTTPException(422,"Consent is required to submit a request.")
+    return store.submit_inquiry(slug,body.release_id,body.request_id,body.name,body.email,
+                                body.company,body.message,[(i.item_id,i.quantity) for i in body.items])

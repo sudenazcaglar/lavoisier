@@ -17,7 +17,7 @@ const ctx={Node,document:{querySelector:s=>s==="#app"?root:null,createElement:t=
  return {ok:true,json:async()=>current};
 }};
 vm.createContext(ctx);
-vm.runInContext(fs.readFileSync("backend/app/web/app.js","utf8")+"\nObject.assign(globalThis,{state,makeEditor,renderEditor,saveEditor,visibleProducts,eligible,normalizedFields,attrObject});",ctx);
+vm.runInContext(fs.readFileSync("backend/app/web/app.js","utf8")+"\nObject.assign(globalThis,{state,makeEditor,renderEditor,saveEditor,visibleProducts,eligible,normalizedFields,attrObject,visitorProducts,comparisonRows});",ctx);
 (async()=>{
  assert.deepEqual(calls,[["strip"]]); // invitation not redeemed on load
  current={id:"product",revision:"0000000000000001",state:"needs_review",title:"Earbuds",sku:"NV-001",price_amount:"899",currency:"TRY",attributes:{},pending:{"field:category":{kind:"field",path:"category",value:"Electronics"},"photo:0":{kind:"photo",source_id:"photo"}},can_approve:false,variants:[],media:[],evidence:[]};
@@ -30,5 +30,15 @@ vm.runInContext(fs.readFileSync("backend/app/web/app.js","utf8")+"\nObject.assig
  failPhoto=false;await ctx.saveEditor();assert.equal(calls.filter(c=>c[1]==="PATCH").length,1);assert.equal(calls.filter(c=>c[1]==="PUT")[1][2].revision,"0000000000000002");assert.equal(ctx.state.editor.product.can_approve,true);
  assert.equal(ctx.state.editor.dirty.size,0);
  assert.throws(()=>ctx.normalizedFields({title:"Test",price_amount:"10",currency:""}),/both/);
+ const sample=[{title:"Earbuds",category:"Audio",price_amount:"899",currency:"TRY",attributes:{Color:"Black"}},
+ {title:"Cable",category:"Accessories",price_amount:"249",currency:"TRY",attributes:{Length:"1.5 m"}},
+ {title:"Adapter",category:"Accessories",price_amount:"10",currency:"USD",attributes:{Power:"20 W"}}];
+ assert.equal(ctx.visitorProducts(sample,"black","")[0].title,"Earbuds");
+ assert.equal(ctx.visitorProducts(sample,"","Accessories").length,2);
+ assert.equal(ctx.visitorProducts(sample.slice(0,2),"","","price")[0].title,"Cable");
+ assert.equal(ctx.visitorProducts(sample,"","","price")[0].title,"Earbuds"); // no mixed-currency ranking
+ const rows=ctx.comparisonRows(sample.slice(0,2));
+ assert.equal(rows.find(r=>r[0]==="Color")[2],"—");
+ console.log("PASS: visitor search, category filtering, currency-safe sorting and comparison.");
  console.log("PASS: invitation, catalog eligibility, revision chaining, partial-save recovery and paired pricing.");
 })().catch(e=>{console.error(e);process.exitCode=1;});
