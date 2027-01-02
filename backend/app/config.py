@@ -21,6 +21,8 @@ class Settings(BaseSettings):
 
     environment: Literal["development", "test", "production"] = "development"
     session_signing_key: SecretStr | None = None
+    public_origin: str | None = None
+    hosted_ingestion_enabled: bool = False
     github_oauth_client_id: str | None = None
     github_oauth_client_secret: SecretStr | None = None
     email_api_key: SecretStr | None = None
@@ -40,6 +42,14 @@ class Settings(BaseSettings):
         if self.session_signing_key is not None:
             if len(self.session_signing_key.get_secret_value().encode("utf-8")) < 32:
                 raise ValueError("The session signing key must contain at least 32 bytes.")
+        if self.public_origin is not None:
+            parsed = urlsplit(self.public_origin)
+            local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+            if (not parsed.hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment
+                    or (parsed.scheme != "https" and not (self.environment != "production" and local and parsed.scheme == "http"))):
+                raise ValueError("Use an HTTPS public origin, or local HTTP in development.")
+            if self.session_signing_key is None:
+                raise ValueError("Browser access requires a session signing key.")
         if bool(self.github_oauth_client_id) != bool(self.github_oauth_client_secret):
             raise ValueError("GitHub OAuth requires both a client ID and a client secret.")
         if self.azure_openai_endpoint is not None:
