@@ -50,6 +50,19 @@ class Database:
 
 
 class ReviewTests(unittest.TestCase):
+    def test_catalog_cover_is_workspace_scoped_and_optional(self):
+        workspace, source = uuid4(), uuid4()
+        first, second = draft(), draft()
+        db = Database([[row(first)+(str(source),), row(second)+(None,)]])
+        result = SqlReviewStore(db).list_products(workspace)
+        self.assertEqual(result[0]["cover_source_id"], str(source))
+        self.assertIsNone(result[1]["cover_source_id"])
+        sql, params = db.cursor.calls[0]
+        self.assertIn("m.workspace_id=p.workspace_id", sql)
+        self.assertIn("s.workspace_id=m.workspace_id", sql)
+        self.assertIn("p.workspace_id=?", sql)
+        self.assertEqual(params, (str(workspace), 0, 100))
+
     def test_optional_fields_and_noop(self):
         p = draft()
         self.assertTrue(ready(p))

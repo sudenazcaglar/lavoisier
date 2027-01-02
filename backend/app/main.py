@@ -1,10 +1,11 @@
 """HTTP application with a fail-closed private API."""
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from .access import AccessDenied, AccessInputError, SqlAccessStore, Tokens
 from .api import AuthThrottle, Services, router
@@ -82,6 +83,26 @@ def create_app(*, settings=None, services=None) -> FastAPI:
     app=FastAPI(title="Lavoisier",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
     app.add_middleware(ApiBoundary)
     app.include_router(router)
+
+    web = Path(__file__).with_name("web")
+    @app.get("/assets/app.css",include_in_schema=False)
+    async def stylesheet():
+        return FileResponse(web / "app.css", media_type="text/css",
+                            headers={"Cache-Control":"no-cache","X-Content-Type-Options":"nosniff"})
+
+    @app.get("/assets/app.js",include_in_schema=False)
+    async def browser_script():
+        return FileResponse(web / "app.js", media_type="text/javascript",
+                            headers={"Cache-Control":"no-cache","X-Content-Type-Options":"nosniff"})
+
+    @app.get("/",include_in_schema=False)
+    async def index():
+        return FileResponse(web / "index.html", headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'",
+        })
 
     @app.get("/health",include_in_schema=False)
     async def health():
