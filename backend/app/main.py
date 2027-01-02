@@ -17,7 +17,7 @@ from .private_storage import PrivateStorage, StorageError
 from .product_review import ReviewError
 from .review_data import SqlReviewStore
 from .showrooms import SqlShowroomStore, ShareUnavailable
-from .sql_data import SqlDatabase, SqlDataError
+from .sql_data import SqlDatabase, SqlDataError, SqlQuotaLedger
 
 
 class ApiBoundary:
@@ -61,11 +61,12 @@ def create_app(*, settings=None, services=None) -> FastAPI:
     async def lifespan(app):
         configuration=settings if settings is not None else load_settings()
         app.state.settings=configuration
-        db=storage=None
+        db=storage=model=None
         app.state.services=None
         app.state.auth_throttle=AuthThrottle()
         app.state.visitor_throttle=AuthThrottle(total_limit=1200,peer_limit=180)
         app.state.inquiry_throttle=AuthThrottle(total_limit=60,peer_limit=5)
+        app.state.assistant_throttle=AuthThrottle(total_limit=60,peer_limit=8)
         try:
             if services is not None:
                 # Dependency injection for offline route tests; normal startup
@@ -76,10 +77,22 @@ def create_app(*, settings=None, services=None) -> FastAPI:
                 if configuration.azure_storage_account:
                     storage=PrivateStorage(configuration)
                 access=SqlAccessStore(db,Tokens(configuration.session_signing_key.get_secret_value()))
+                showrooms=SqlShowroomStore(db,storage=storage)
+                assistant=None
+                if configuration.showroom_assistant_enabled:
+                    from .foundry import FoundryClient
+                    from .catalog_generation import GenerationQuote
+                    from .showroom_assistant import ShowroomAssistantService
+                    model=FoundryClient(configuration)
+                    quote=GenerationQuote(configuration.assistant_input_rate_microusd_per_million,
+                        configuration.assistant_output_rate_microusd_per_million,configuration.assistant_input_token_ceiling)
+                    assistant=ShowroomAssistantService(store=showrooms,ledger=SqlQuotaLedger(db),model=model,quote=quote)
                 app.state.services=Services(access,SqlReviewStore(db,storage=storage),SqlIngestionStore(db),storage,
-                                            showrooms=SqlShowroomStore(db,storage=storage))
+                                            showrooms=showrooms,assistant=assistant)
             yield
         finally:
+            if model is not None:
+                model.close()
             if storage is not None:
                 storage.close()
             if db is not None:

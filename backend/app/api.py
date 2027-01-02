@@ -15,6 +15,7 @@ from starlette.datastructures import UploadFile
 from .access import AccessDenied, AccessInputError, SESSION_SECONDS, normalize_email
 from .catalog_sources import MAX_FILE_BYTES, SourceValidationError
 from .ingestion_service import MAX_BATCH_BYTES, Upload, submit_ingestion
+from .sql_data import QuotaDenied, SqlDataError
 
 router=APIRouter(prefix="/api")
 
@@ -27,6 +28,7 @@ class Services:
     storage: object | None = None
     email_sender: object | None = None
     showrooms: object | None = None
+    assistant: object | None = None
 
 
 class Input(BaseModel):
@@ -201,7 +203,8 @@ def session_info(request:Request,session=Depends(identity),svc=Depends(services)
     return {"workspace_id":str(session.workspace_id),"kind":session.kind,
             "ingestion_enabled":bool(request.app.state.settings.hosted_ingestion_enabled and svc.ingestion and svc.storage),
             "email_enabled":svc.email_sender is not None,"showrooms_enabled":svc.showrooms is not None,
-            "sharing_enabled":bool(request.app.state.settings.public_showrooms_enabled and svc.showrooms)}
+            "sharing_enabled":bool(request.app.state.settings.public_showrooms_enabled and svc.showrooms),
+            "assistant_enabled":assistant_available(request,session,svc)}
 
 
 @router.post("/access/logout",dependencies=[Depends(require_origin)])
@@ -462,3 +465,37 @@ def public_inquiry(slug:str,body:InquiryInput,store=Depends(showroom_service)):
         raise HTTPException(422,"Consent is required to submit a request.")
     return store.submit_inquiry(slug,body.release_id,body.request_id,body.name,body.email,
                                 body.company,body.message,[(i.item_id,i.quantity) for i in body.items])
+
+
+class AssistantInput(Input):
+    release_id: UUID
+    question: StrictStr = Field(min_length=1,max_length=1000)
+    request_key: UUID
+    focus_ids: list[UUID] = Field(default_factory=list,max_length=10)
+
+
+def assistant_gate(request: Request):
+    if not request.app.state.settings.showroom_assistant_enabled:
+        raise HTTPException(404,"Assistant is not available.")
+
+
+def assistant_available(request,session,svc):
+    if (not request.app.state.settings.showroom_assistant_enabled or svc.assistant is None
+            or session.kind not in ("owner","private_link","private_email")):
+        return False
+    try:
+        return bool(svc.assistant.available(session))
+    except SqlDataError:
+        # If schema, policy, or database is unavailable, preserve normal browsing.
+        return False
+
+
+@router.post("/showrooms/{room_id}/assistant",dependencies=[Depends(assistant_gate),Depends(require_origin)])
+def ask_showroom(room_id:UUID,body:AssistantInput,request:Request,session=Depends(identity),svc=Depends(services)):
+    if svc.assistant is None or session.kind not in ("owner","private_link","private_email"):
+        raise HTTPException(404,"Assistant is not available.")
+    request.app.state.assistant_throttle.check(request.client.host if request.client else "unknown")
+    try:
+        return svc.assistant.ask(session,room_id,body.release_id,body.question,body.request_key,tuple(body.focus_ids))
+    except QuotaDenied:
+        raise HTTPException(429,"Assistant allowance is unavailable.") from None

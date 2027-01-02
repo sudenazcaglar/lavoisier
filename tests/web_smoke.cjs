@@ -17,7 +17,7 @@ const ctx={Node,document:{querySelector:s=>s==="#app"?root:null,createElement:t=
  return {ok:true,json:async()=>current};
 }};
 vm.createContext(ctx);
-vm.runInContext(fs.readFileSync("backend/app/web/app.js","utf8")+"\nObject.assign(globalThis,{state,makeEditor,renderEditor,saveEditor,visibleProducts,eligible,normalizedFields,attrObject,visitorProducts,comparisonRows});",ctx);
+vm.runInContext(fs.readFileSync("backend/app/web/app.js","utf8")+"\nObject.assign(globalThis,{state,makeEditor,renderEditor,saveEditor,visibleProducts,eligible,normalizedFields,attrObject,visitorProducts,comparisonRows,assistantAction});",ctx);
 (async()=>{
  assert.deepEqual(calls,[["strip"]]); // invitation not redeemed on load
  current={id:"product",revision:"0000000000000001",state:"needs_review",title:"Earbuds",sku:"NV-001",price_amount:"899",currency:"TRY",attributes:{},pending:{"field:category":{kind:"field",path:"category",value:"Electronics"},"photo:0":{kind:"photo",source_id:"photo"}},can_approve:false,variants:[],media:[],evidence:[]};
@@ -39,6 +39,15 @@ vm.runInContext(fs.readFileSync("backend/app/web/app.js","utf8")+"\nObject.assig
  assert.equal(ctx.visitorProducts(sample,"","","price")[0].title,"Earbuds"); // no mixed-currency ranking
  const rows=ctx.comparisonRows(sample.slice(0,2));
  assert.equal(rows.find(r=>r[0]==="Color")[2],"—");
+ const known=[{id:"one"},{id:"two"},{id:"three"}],existing=new Map([["three",1]]);
+ const comparison=ctx.assistantAction({release_id:"release",action:"compare_products",product_ids:["two","one"]},"release",known,existing);
+ assert.equal(comparison.ids.join(","),"two,one");
+ const request=ctx.assistantAction({release_id:"release",action:"prepare_request",product_ids:["one"],request_items:[{item_id:"one",quantity:10}]},"release",known,existing);
+ assert.equal(request.request.get("one"),10);assert.equal(request.request.get("three"),1);assert.equal(existing.size,1);
+ assert.throws(()=>ctx.assistantAction({release_id:"old",action:"show_products",product_ids:["one"]},"release",known,existing),/changed/);
+ assert.throws(()=>ctx.assistantAction({release_id:"release",action:"show_products",product_ids:["foreign"]},"release",known,existing),/unavailable/);
+ assert.throws(()=>ctx.assistantAction({release_id:"release",action:"prepare_request",product_ids:["one"],request_items:[{item_id:"one",quantity:1001}]},"release",known,existing),/invalid request/);
+ console.log("PASS: assistant action routing, release scope and inert request preparation.");
  console.log("PASS: visitor search, category filtering, currency-safe sorting and comparison.");
  console.log("PASS: invitation, catalog eligibility, revision chaining, partial-save recovery and paired pricing.");
 })().catch(e=>{console.error(e);process.exitCode=1;});

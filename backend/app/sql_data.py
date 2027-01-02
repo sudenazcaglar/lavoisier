@@ -108,7 +108,7 @@ class SqlQuotaLedger:
     def reserve(self, *, workspace_id: UUID, grant_id: UUID, request_key: UUID,
                 operation: str, upper_bound_microusd: int) -> UUID:
         if (any(not isinstance(v, UUID) for v in (workspace_id, grant_id, request_key))
-                or operation not in ("catalog_generation", "pdf_layout", "catalog_embedding", "catalog_assistant")
+                or operation not in ("catalog_generation", "pdf_layout", "catalog_embedding")
                 or type(upper_bound_microusd) is not int or not 1 <= upper_bound_microusd <= 10_000_000):
             raise QuotaDenied("A valid bounded reservation is required.")
         with self._db.session() as cursor:
@@ -126,6 +126,46 @@ class SqlQuotaLedger:
                 raise QuotaDenied("No valid durable reservation was returned.") from None
         return reservation
     
+    def reserve_assistant(self, *, workspace_id: UUID, grant_id: UUID, request_key: UUID,
+                          upper_bound_microusd: int) -> UUID:
+        """Uses only the dedicated procedure added by migration 0004."""
+        if (any(not isinstance(v, UUID) for v in (workspace_id,grant_id,request_key))
+                or type(upper_bound_microusd) is not int or not 1 <= upper_bound_microusd <= 10_000_000):
+            raise QuotaDenied("A valid bounded assistant reservation is required.")
+        with self._db.session() as cursor:
+            cursor.execute("""
+                EXEC billing.reserve_assistant_usage
+                 @workspace_id=?, @grant_id=?, @request_key=?, @upper_bound_microusd=?;
+                """, str(workspace_id),str(grant_id),str(request_key),upper_bound_microusd)
+            row=cursor.fetchone()
+            try:
+                if row is None:
+                    raise QuotaDenied("No durable assistant reservation was returned.")
+                return UUID(str(row[0]))
+            except (ValueError,TypeError,IndexError):
+                raise QuotaDenied("No valid assistant reservation was returned.") from None
+
+    def assistant_available(self, *, workspace_id: UUID, grant_id: UUID) -> bool:
+        if not isinstance(workspace_id,UUID) or not isinstance(grant_id,UUID):
+            return False
+        with self._db.session() as cursor:
+            cursor.execute("""
+                SELECT 1 FROM billing.assistant_allowances a
+                JOIN app.access_grants g ON g.workspace_id=a.workspace_id AND g.id=a.grant_id
+                JOIN app.workspaces w ON w.id=g.workspace_id AND w.archived_at IS NULL
+                CROSS JOIN billing.policy p
+                LEFT JOIN billing.monthly_usage m ON m.period_start=DATEFROMPARTS(YEAR(SYSUTCDATETIME()),MONTH(SYSUTCDATETIME()),1)
+                WHERE a.workspace_id=? AND a.grant_id=? AND a.enabled=1
+                  AND g.grant_kind IN ('owner','private_link','private_email')
+                  AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>SYSUTCDATETIME())
+                  AND (g.redeemed_at IS NOT NULL OR g.grant_kind='owner')
+                  AND p.id=1 AND p.sponsored_ai_enabled=1
+                  AND ISNULL(m.spent_microusd,0)+ISNULL(m.reserved_microusd,0)<p.monthly_cap_microusd
+                  AND a.spent_microusd+a.reserved_microusd<a.max_cost_microusd
+                  AND a.consumed_requests+a.reserved_requests<a.max_requests;
+                """,str(workspace_id),str(grant_id))
+            return cursor.fetchone() is not None
+
     def finalize(self, *, workspace_id: UUID, reservation_id: UUID, outcome: str,
                  actual_microusd: int | None) -> None:
         if (any(not isinstance(v, UUID) for v in (workspace_id, reservation_id))

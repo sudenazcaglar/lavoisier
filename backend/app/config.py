@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     hosted_ingestion_enabled: bool = False
     public_showrooms_enabled: bool = False
     public_inquiries_enabled: bool = False
+    showroom_assistant_enabled: bool = False
+    assistant_input_rate_microusd_per_million: int | None = None
+    assistant_output_rate_microusd_per_million: int | None = None
+    assistant_input_token_ceiling: int | None = None
     github_oauth_client_id: str | None = None
     github_oauth_client_secret: SecretStr | None = None
     email_api_key: SecretStr | None = None
@@ -44,6 +48,13 @@ class Settings(BaseSettings):
         if self.session_signing_key is not None:
             if len(self.session_signing_key.get_secret_value().encode("utf-8")) < 32:
                 raise ValueError("The session signing key must contain at least 32 bytes.")
+        if self.showroom_assistant_enabled:
+            rates = (self.assistant_input_rate_microusd_per_million, self.assistant_output_rate_microusd_per_million)
+            if (not self.public_origin or not self.azure_sql_server or not self.azure_openai_endpoint
+                    or any(type(rate) is not int or rate <= 0 for rate in rates)
+                    or type(self.assistant_input_token_ceiling) is not int
+                    or not 1 <= self.assistant_input_token_ceiling <= 160000):
+                raise ValueError("Assistant requires a configured private application and approved bounded pricing.")
         if self.public_inquiries_enabled and not self.public_showrooms_enabled:
             raise ValueError("Public inquiries require public showrooms.")
         if self.public_showrooms_enabled and not self.public_origin:

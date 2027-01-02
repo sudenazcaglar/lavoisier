@@ -443,8 +443,8 @@ def run_assistant(context: AssistantContext, *, workspace_id: UUID, grant_id: UU
                   ledger: AssistantLedger, model, approved_quote: GenerationQuote | None = None):
     """One provider request at most, only behind a dedicated durable reservation.
 
-    No production adapter implementing reserve_assistant is connected yet.
-    Existing SqlQuotaLedger.reserve cannot implicitly spend an ingestion grant.
+    The dedicated reservation procedure must be installed and explicitly
+    authorized. Ingestion grants cannot implicitly fund the assistant.
     """
     if approved_quote is None:
         raise AssistantError("Assistant inference has not been authorized.")
@@ -452,9 +452,10 @@ def run_assistant(context: AssistantContext, *, workspace_id: UUID, grant_id: UU
         raise AssistantError("Invalid assistant access or request.")
     if not callable(getattr(ledger,"reserve_assistant",None)):
         raise AssistantError("A dedicated assistant usage allowance is required.")
-    if context.request_wire_bound > approved_quote.input_token_ceiling:
+    input_bound=context.request_wire_bound
+    if input_bound > approved_quote.input_token_ceiling:
         raise AssistantError("The question exceeds the approved model input allowance.")
-    upper = max(1,approved_quote.cost(approved_quote.input_token_ceiling,MAX_COMPLETION_TOKENS))
+    upper = max(1,approved_quote.cost(input_bound,MAX_COMPLETION_TOKENS))
     if upper>10_000_000:
         raise AssistantError("The question exceeds the allowed reservation size.")
     reservation = ledger.reserve_assistant(workspace_id=workspace_id,grant_id=grant_id,request_key=request_key,
@@ -477,7 +478,7 @@ def run_assistant(context: AssistantContext, *, workspace_id: UUID, grant_id: UU
         ledger.finalize(workspace_id=workspace_id,reservation_id=reservation,outcome="settled",actual_microusd=actual)
     except Exception:
         raise AssistantError("Assistant usage could not be reconciled; do not retry automatically.") from None
-    if usage.input_tokens>approved_quote.input_token_ceiling or usage.output_tokens>MAX_COMPLETION_TOKENS or actual>upper:
+    if usage.input_tokens>input_bound or usage.output_tokens>MAX_COMPLETION_TOKENS or actual>upper:
         raise AssistantError("The model exceeded the approved usage estimate.")
     return resolve_assistant_plan(context,plan)
 
@@ -488,7 +489,8 @@ def ask_saved_showroom(*, store, identity: SessionIdentity, room_id: UUID, relea
     """Private authorized entry point for a later API adapter; no anonymous mode."""
     if approved_quote is None:
         raise AssistantError("Assistant inference has not been authorized.")
-    if not isinstance(identity,SessionIdentity) or not isinstance(room_id,UUID):
+    if (not isinstance(identity,SessionIdentity) or identity.kind not in ("owner","private_link","private_email")
+            or not isinstance(room_id,UUID)):
         raise AssistantError("An authenticated showroom workspace is required.")
     # The service must receive identity from the authenticated server session,
     # never from browser workspace/grant IDs. The existing store scopes the SQL.
@@ -496,3 +498,19 @@ def ask_saved_showroom(*, store, identity: SessionIdentity, room_id: UUID, relea
     context=prepare_assistant_context(release,expected_release_id=release_id,question=question,focus_ids=focus_ids)
     return run_assistant(context,workspace_id=identity.workspace_id,grant_id=identity.grant_id,
                          request_key=request_key,ledger=ledger,model=model,approved_quote=approved_quote)
+
+
+class ShowroomAssistantService:
+    """Private service instance with server-owned model pricing and allowance."""
+    def __init__(self, *, store, ledger, model, quote: GenerationQuote):
+        self.store,self.ledger,self.model,self.quote=store,ledger,model,quote
+
+    def available(self, identity: SessionIdentity) -> bool:
+        return (identity.kind in ("owner","private_link","private_email")
+                and self.ledger.assistant_available(workspace_id=identity.workspace_id,grant_id=identity.grant_id))
+
+    def ask(self, identity: SessionIdentity, room_id: UUID, release_id: UUID, question: str,
+            request_key: UUID, focus_ids=()):
+        return ask_saved_showroom(store=self.store,identity=identity,room_id=room_id,release_id=release_id,
+            question=question,request_key=request_key,focus_ids=focus_ids,ledger=self.ledger,model=self.model,
+            approved_quote=self.quote)

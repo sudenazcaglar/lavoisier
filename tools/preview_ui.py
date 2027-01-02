@@ -47,7 +47,7 @@ def products(photo):
     return result
 
 
-def make_handler(photo_bytes, photo_type):
+def make_handler(photo_bytes, photo_type, assistant_preview=False):
     catalog = products(photo_bytes)
     rooms, releases = {}, {}
 
@@ -62,7 +62,7 @@ def make_handler(photo_bytes, photo_type):
             return None
         return {"title": room["title"], "description": room["description"], "revision": room["revision"],
                 "product_revisions": {p["id"]: p["revision"] for p in items},
-                "products": [{**{key: deepcopy(p[key]) for key in ("title","sku","category","description","price_amount","currency","attributes","variants")},
+                "products": [{"id": p["id"], **{key: deepcopy(p[key]) for key in ("title","sku","category","description","price_amount","currency","attributes","variants")},
                               "photos": ["/api/photos/sample-photo" for media in p["media"]]} for p in items]}
     signed_in = True
 
@@ -103,7 +103,8 @@ def make_handler(photo_bytes, photo_type):
             if not signed_in:
                 return self.error(401, "Use the preview access code: preview")
             if path == "/api/access/session":
-                return self.reply(200, {"kind": "owner", "workspace_id": "local-preview", "ingestion_enabled": False, "showrooms_enabled": True})
+                return self.reply(200, {"kind": "owner", "workspace_id": "local-preview", "ingestion_enabled": False, "showrooms_enabled": True,
+                                        "assistant_enabled": assistant_preview, "assistant_preview": assistant_preview})
             if path == "/api/products":
                 return self.reply(200, list(catalog.values()))
             if path == "/api/showrooms":
@@ -173,6 +174,31 @@ def make_handler(photo_bytes, photo_type):
             parts = path.split("/")
             if len(parts) >= 4 and parts[1:3] == ["api", "showrooms"] and parts[3] in rooms:
                 room = rooms[parts[3]]
+                # Explicit opt-in UI exercise only. Never interpret arbitrary
+                # language as AI or use a provider. Resolve examples from this
+                # local saved release (not fixed product IDs).
+                if self.command == "POST" and parts[4:] == ["assistant"] and assistant_preview:
+                    release = releases.get(room["release_id"])
+                    if not release or body.get("release_id") != release["release_id"]:
+                        return self.error(409, "Open the current saved release.")
+                    items = release["products"]
+                    question = body.get("question")
+                    modes = {"Show the collection": ("show_products",items[:10]),
+                             "Compare two products": ("compare_products",items[:2]),
+                             "Show product details": ("show_product",items[:1]),
+                             "Prepare a request": ("prepare_request",items[:2])}
+                    if not isinstance(question,str) or question not in modes:
+                        return self.error(422, "Choose one of the local preview examples. No live AI is connected.")
+                    mode, selected = modes[question]
+                    if mode == "compare_products" and len(selected) < 2:
+                        return self.error(409, "Add two approved products to compare.")
+                    facts = [{"item_id":p["id"],"label":k,"value":v,"path":"attribute","variant":None}
+                             for p in selected for k,v in list(p["attributes"].items())[:2]]
+                    return self.reply(200,{"release_id":release["release_id"],"language":"en","action":mode,
+                        "message":"Local interaction example.","message_code":"preview",
+                        "product_ids":[p["id"] for p in selected],"facts":facts,
+                        "request_items":[{"item_id":p["id"],"quantity":2} for p in selected] if mode=="prepare_request" else [],
+                        "matched_count":len(selected),"coverage":"selected_candidates","catalog_details_complete":True})
                 if body.get("revision") != room["revision"]:
                     return self.error(409, "Reload the showroom before editing.")
                 if self.command == "PUT" and len(parts) == 4:
@@ -237,6 +263,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--photo", type=Path, help="Optional local JPEG, PNG or WebP sample photo.")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--assistant-preview", action="store_true", help="Exercise local assistant UI example actions; no AI.")
     args = parser.parse_args()
     photo_bytes, photo_type = None, None
     if args.photo:
@@ -244,7 +271,7 @@ def main():
         if photo_type not in ("image/jpeg", "image/png", "image/webp") or not args.photo.is_file() or args.photo.stat().st_size > 10 * 1024 * 1024:
             parser.error("Choose a local JPEG, PNG or WebP of at most 10 MiB.")
         photo_bytes = args.photo.read_bytes()
-    with HTTPServer(("127.0.0.1", args.port), make_handler(photo_bytes, photo_type)) as server:
+    with HTTPServer(("127.0.0.1", args.port), make_handler(photo_bytes, photo_type,args.assistant_preview)) as server:
         print(f"Local UI preview: http://127.0.0.1:{server.server_port}", flush=True)
         print("Sample data only. Changes reset on restart. No Azure access. Press Ctrl+C to stop.", flush=True)
         try:
