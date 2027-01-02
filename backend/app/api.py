@@ -26,6 +26,7 @@ class Services:
     ingestion: object | None = None
     storage: object | None = None
     email_sender: object | None = None
+    showrooms: object | None = None
 
 
 class Input(BaseModel):
@@ -197,7 +198,7 @@ def verify_email(body:CodeInput,request:Request,response:Response,svc=Depends(se
 def session_info(request:Request,session=Depends(identity),svc=Depends(services)):
     return {"workspace_id":str(session.workspace_id),"kind":session.kind,
             "ingestion_enabled":bool(request.app.state.settings.hosted_ingestion_enabled and svc.ingestion and svc.storage),
-            "email_enabled":svc.email_sender is not None}
+            "email_enabled":svc.email_sender is not None,"showrooms_enabled":svc.showrooms is not None}
 
 
 @router.post("/access/logout",dependencies=[Depends(require_origin)])
@@ -314,3 +315,69 @@ async def upload_catalog(request:Request,session=Depends(identity),svc=Depends(s
     except SourceValidationError:
         raise
     return {"run_id":str(submission.run_id),"enqueue_confirmed":submission.enqueue_confirmed}
+
+
+# Showroom releases are private until a separately approved public visitor
+# boundary is configured. All routes use the same workspace identity.
+class ShowroomCreate(Input):
+    title: StrictStr = Field(min_length=1, max_length=200)
+    description: StrictStr | None = Field(default=None, max_length=2000)
+
+
+class ShowroomEdit(ShowroomCreate, RevisionInput):
+    product_ids: list[UUID] = Field(max_length=100)
+
+
+class ShowroomRelease(RevisionInput):
+    product_revisions: dict[StrictStr, StrictStr] = Field(min_length=1, max_length=100)
+
+
+def showroom_service(svc=Depends(services)):
+    if svc.showrooms is None:
+        raise HTTPException(503, "Showrooms are not configured.")
+    return svc.showrooms
+
+
+@router.get("/showrooms")
+def showrooms(session=Depends(identity), store=Depends(showroom_service)):
+    return store.list_rooms(session.workspace_id)
+
+
+@router.post("/showrooms",status_code=201,dependencies=[Depends(require_origin)])
+def create_showroom(body:ShowroomCreate,session=Depends(identity),store=Depends(showroom_service)):
+    return store.create_room(session.workspace_id,body.title,body.description)
+
+
+@router.get("/showrooms/{room_id}")
+def showroom(room_id:UUID,session=Depends(identity),store=Depends(showroom_service)):
+    return store.get_room(session.workspace_id,room_id)
+
+
+@router.put("/showrooms/{room_id}",dependencies=[Depends(require_origin)])
+def save_showroom(room_id:UUID,body:ShowroomEdit,session=Depends(identity),store=Depends(showroom_service)):
+    return store.save_room(session.workspace_id,room_id,_revision(body.revision),body.title,body.description,body.product_ids)
+
+
+@router.get("/showrooms/{room_id}/preview")
+def preview_showroom(room_id:UUID,session=Depends(identity),store=Depends(showroom_service)):
+    return store.preview(session.workspace_id,room_id)
+
+
+@router.post("/showrooms/{room_id}/release",status_code=201,dependencies=[Depends(require_origin)])
+def release_showroom(room_id:UUID,body:ShowroomRelease,session=Depends(identity),store=Depends(showroom_service)):
+    return store.release(session.workspace_id,room_id,_revision(body.revision),body.product_revisions)
+
+
+@router.get("/showrooms/{room_id}/release")
+def current_showroom_release(room_id:UUID,session=Depends(identity),store=Depends(showroom_service)):
+    return store.get_release(session.workspace_id,room_id)
+
+
+@router.get("/showrooms/{room_id}/releases/{release_id}/items/{item_id}/photos/{index}")
+def showroom_release_photo(room_id:UUID,release_id:UUID,item_id:UUID,index:int,session=Depends(identity),store=Depends(showroom_service)):
+    return Response(store.release_photo(session.workspace_id,room_id,release_id,item_id,index),media_type="image/jpeg")
+
+
+@router.get("/showrooms/{room_id}/preview/items/{product_id}/photos/{index}")
+def showroom_preview_photo(room_id:UUID,product_id:UUID,index:int,session=Depends(identity),store=Depends(showroom_service)):
+    return Response(store.preview_photo(session.workspace_id,room_id,product_id,index),media_type="image/jpeg")

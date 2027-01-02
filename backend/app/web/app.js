@@ -1,7 +1,7 @@
 const app = document.querySelector("#app");
 const pageSize = 100;
 const scalarNames = {title:"Product name",sku:"SKU",category:"Category",description:"Description",price_amount:"Price",currency:"Currency"};
-const state = {session:null, products:[], selected:new Set(), filter:"all", query:"", offset:0, more:false, editor:null, busy:false, message:"", error:false};
+const state = {session:null, products:[], selected:new Set(), filter:"all", query:"", offset:0, more:false, editor:null, room:null, section:"catalog", busy:false, message:"", error:false};
 let invite = new URLSearchParams(location.hash.slice(1)).get("invite");
 let ownerToken = new URLSearchParams(location.hash.slice(1)).get("owner");
 if (location.hash) history.replaceState(null,"",location.pathname + location.search);
@@ -24,16 +24,17 @@ const statusOf = (p) => p.state==="ready"&&p.can_approve?"approved":p.can_approv
 const statusLabel = {review:"Needs review",ready:"Ready",approved:"Approved"};
 const status = (p) => el("span","status "+statusOf(p),statusLabel[statusOf(p)]);
 const sourceUrl = (id) => "/api/photos/"+encodeURIComponent(id);
-function photo(id,alt="",caption="") {
+function imageFrame(url,alt="",caption="") {
   const frame=el("div","photo-frame");
   const empty=()=>el("div","empty-photo",el("span","empty-icon"),"No photo");
-  if(id){
-    const image=el("img"); image.src=sourceUrl(id); image.alt=alt; image.loading="lazy";
+  if(url){
+    const image=el("img"); image.src=url; image.alt=alt; image.loading="lazy";
     image.addEventListener("error",()=>frame.replaceChildren(el("div","empty-photo",el("span","empty-icon"),"Photo unavailable")));
     frame.append(image); if(caption) frame.append(el("span","photo-caption",caption));
   }else frame.append(empty());
   return frame;
 }
+function photo(id,alt="",caption=""){return imageFrame(id?sourceUrl(id):null,alt,caption);}
 function field(label,value,onChange,{wide=false, multiline=false, type="text", max=250, placeholder="", disabled=false}={}){
   const wrap=el("div","field"+(wide?" full":""));
   const input=el(multiline?"textarea":"input","input"); input.value=txt(value);
@@ -67,12 +68,16 @@ async function action(fn){
   finally{state.busy=false;controls.forEach(x=>{if(x.isConnected)x.disabled=false;});}
 }
 function header(){
-  const logo=btn("Lavoisier",()=>leaveEditor(),"wordmark");logo.className="wordmark";
+  const logo=btn("Lavoisier",()=>goCatalog(),"wordmark");logo.className="wordmark";
   const nav=el("div","topnav");
-  if(state.session)nav.append(el("span","nav-current","Catalog"),btn("Sign out",()=>action(async()=>{
-    if(!confirmLeave())return;
-    await api("/access/logout","POST");state.session=null;state.editor=null;state.products=[];state.selected.clear();info();renderAccess();
-  }),"quiet"));
+  if(state.session){
+    nav.append(btn("Catalog",goCatalog,state.section==="catalog"?"":"quiet"));
+    if(state.session.showrooms_enabled)nav.append(btn("Showrooms",()=>{if(confirmLeave())action(()=>loadShowrooms());},state.section==="showrooms"?"":"quiet"));
+    nav.append(btn("Sign out",()=>action(async()=>{
+      if(!confirmLeave())return;
+      await api("/access/logout","POST");state.session=null;state.editor=null;state.room=null;state.products=[];state.selected.clear();info();renderAccess();
+    }),"quiet"));
+  }
   return el("header","topbar",logo,nav);
 }
 function show(root){app.replaceChildren(header(),root);app.setAttribute("aria-busy","false");}
@@ -99,7 +104,7 @@ async function start(){
 }
 async function loadCatalog(offset=0){
   const products=await api("/products?limit="+pageSize+"&offset="+offset);
-  state.editor=null;state.products=products;state.offset=offset;state.more=products.length===pageSize;state.selected.clear();renderCatalog();
+  state.section="catalog";state.room=null;state.editor=null;state.products=products;state.offset=offset;state.more=products.length===pageSize;state.selected.clear();renderCatalog();
 }
 function visibleProducts(){
   const q=state.query.trim().toLocaleLowerCase();
@@ -181,9 +186,10 @@ function makeEditor(product){
   return {product,fields:Object.fromEntries(Object.keys(scalarNames).map(k=>[k,txt(product[k])])),attrs:entries(product.attributes).map(([name,value])=>({name,value})),photos:(product.media||[]).map(m=>m.source_id).filter(Boolean),variants:clone(product.variants||[]).map(v=>({...v,attrs:entries(v.attributes).map(([name,value])=>({name,value}))})),decisions:{},dismissPhotos:new Set(),variantDecisions:{},dirty:new Set(),gallery:null,photoOffset:0,activePhoto:null,evidenceOpen:false};
 }
 async function openProduct(id){const p=await api("/products/"+encodeURIComponent(id));state.editor=makeEditor(p);info();renderEditor();}
-function confirmLeave(){return !state.editor?.dirty.size||window.confirm("Discard unsaved changes?");}
+function confirmLeave(){return !(state.editor?.dirty.size||state.room?.dirty)||window.confirm("Discard unsaved changes?");}
+function goCatalog(){if(state.busy||!state.session||!confirmLeave())return;action(async()=>{info();await loadCatalog();});}
 function leaveEditor(){if(state.busy||!state.session)return;if(!confirmLeave())return;action(async()=>{info();await loadCatalog(state.offset);});}
-window.addEventListener("beforeunload",e=>{if(state.editor?.dirty.size){e.preventDefault();e.returnValue="";}});
+window.addEventListener("beforeunload",e=>{if(state.editor?.dirty.size||state.room?.dirty){e.preventDefault();e.returnValue="";}});
 function mark(section){const e=state.editor;e.dirty.add(section);const b=document.querySelector("#save");if(b)b.disabled=false;const a=document.querySelector("#approve-one");if(a)a.disabled=true;const s=document.querySelector("#save-state");if(s)s.textContent="Unsaved changes";}
 function attrObject(rows){
   const result=Object.create(null), seen=new Set();
@@ -346,5 +352,90 @@ function renderEditor(){
   const save=btn("Save changes",()=>action(saveEditor),"primary",!e.dirty.size);save.id="save";
   const saved=el("span","muted",e.dirty.size?"Unsaved changes":"All changes saved");saved.id="save-state";
   const bar=el("div","savebar",saved,el("div","actions",btn("Back to products",leaveEditor),save));show(el("div","",shell,bar));
+}
+// The builder uses the same catalog UI and private browser session.
+// No public link or AI request is enabled here.
+async function loadShowrooms(){
+  const rooms=await api("/showrooms");state.section="showrooms";state.room=null;state.editor=null;info();
+  const shell=el("section","shell"),name=el("input","input");name.placeholder="Showroom name";name.maxLength=200;name.setAttribute("aria-label","Showroom name");
+  const create=btn("Create showroom",()=>action(async()=>{if(!name.value.trim())throw new Error("Enter a showroom name.");const room=await api("/showrooms","POST",{title:name.value.trim()});await openShowroom(room.id);}),"primary",false);
+  shell.append(el("div","heading",el("h1","","Showrooms")),notice(),el("div","toolbar",name,create));
+  const grid=el("div","catalog-grid");
+  for(const room of rooms){
+    const card=el("article","product-card",el("div","card-info",el("h2","",room.title),el("p","muted",room.product_count+" products"),el("div","card-meta",el("span","status "+(room.release_id?"approved":""),room.release_id?"Release saved":"Draft"),btn("Edit",()=>action(()=>openShowroom(room.id)),"primary"))));
+    grid.append(card);
+  }
+  shell.append(rooms.length?grid:el("div","empty-state",el("h2","","Create your first showroom")));show(shell);
+}
+async function openShowroom(id){
+  const room=await api("/showrooms/"+encodeURIComponent(id));const products=await api("/products?limit=100&offset=0");
+  state.section="showrooms";state.editor=null;
+  state.room={...room,selected:[...room.products],available:products,offset:0,more:products.length===100,query:"",dirty:false};
+  info();renderShowroom();
+}
+function showroomDirty(){state.room.dirty=true;const save=document.querySelector("#room-save");if(save)save.disabled=false;const preview=document.querySelector("#room-preview");if(preview)preview.disabled=true;const status=document.querySelector("#room-save-state");if(status)status.textContent="Unsaved changes";}
+function renderShowroom(){
+  const room=state.room,shell=el("section","shell");
+  const back=()=>{if(confirmLeave())action(loadShowrooms);};
+  const preview=btn("Preview showroom",()=>action(async()=>{const view=await api("/showrooms/"+room.id+"/preview");renderVisitor(view,false);}),"primary",room.dirty||!room.selected.length||room.selected.some(p=>!p.approved));preview.id="room-preview";
+  const heading=el("div","heading",el("div","",el("h1","",room.title),el("p","muted",room.selected.length+" selected products")),el("div","actions",room.release_id?btn("View saved release",()=>action(async()=>{if(!confirmLeave())return;renderVisitor(await api("/showrooms/"+room.id+"/release"),true);})):null,preview));
+  shell.append(el("div","breadcrumb",btn("← Showrooms",back,"quiet")),heading,notice());
+  const details=el("div","field-grid",field("Showroom name",room.title,v=>{room.title=v;showroomDirty();},{max:200,wide:true}),field("Introduction",room.description,v=>{room.description=v;showroomDirty();},{max:2000,wide:true,multiline:true}));
+  const chosen=el("div","panel-stack"),available=el("div","panel-stack");
+  function drawChosen(){
+    chosen.replaceChildren();
+    if(!room.selected.length)chosen.append(el("p","muted","Choose approved products from your catalog."));
+    room.selected.forEach((p,index)=>{
+      const move=(to)=>{[room.selected[index],room.selected[to]]=[room.selected[to],room.selected[index]];showroomDirty();drawChosen();};
+      chosen.append(el("div","task",el("div","row",el("h3","",p.title),!p.approved?el("span","status review","Needs approval"):null),p.sku?el("small","",p.sku):null,
+        el("div","row",btn("Move up",()=>move(index-1),"",index===0),btn("Move down",()=>move(index+1),"",index===room.selected.length-1),btn("Remove",()=>{room.selected.splice(index,1);showroomDirty();drawChosen();drawAvailable();},"quiet danger"))));
+    });
+  }
+  function drawAvailable(){
+    available.replaceChildren();
+    const selection=new Set(room.selected.map(p=>p.id));const query=room.query.toLocaleLowerCase();
+    const choices=room.available.filter(p=>statusOf(p)==="approved"&&!selection.has(p.id)&&[p.title,p.sku,p.category].some(v=>txt(v).toLocaleLowerCase().includes(query)));
+    if(!choices.length)available.append(el("p","muted","No more approved products on this page."));
+    for(const p of choices)available.append(el("div","task",el("div","row",el("h3","",p.title),btn("Add",()=>{if(room.selected.length>=100){info("Choose up to 100 products.",true);return;}room.selected.push({id:p.id,title:p.title,sku:p.sku,approved:true});showroomDirty();drawChosen();drawAvailable();},"",room.selected.length>=100)),p.sku?el("small","",p.sku):null));
+  }
+  const search=el("input","input");search.type="search";search.value=room.query;search.placeholder="Search approved products";search.setAttribute("aria-label","Search approved products on this page");search.addEventListener("input",()=>{room.query=search.value;drawAvailable();});
+  const page=async offset=>{const list=await api("/products?limit=100&offset="+offset);room.available=list;room.offset=offset;room.more=list.length===100;renderShowroom();};
+  const chooser=el("div","panel-stack",search,available,el("div","row",btn("Previous",()=>action(()=>page(Math.max(0,room.offset-100))),"",room.offset===0),btn("Next",()=>action(()=>page(room.offset+100)),"",!room.more)));
+  drawChosen();drawAvailable();
+  const save=btn("Save showroom",()=>action(async()=>{
+    if(!room.title.trim())throw new Error("Enter a showroom name.");
+    const updated=await api("/showrooms/"+room.id,"PUT",{revision:room.revision,title:room.title.trim(),description:optional(room.description),product_ids:room.selected.map(p=>p.id)});
+    Object.assign(room,updated,{selected:[...updated.products],dirty:false});info("Showroom saved.");renderShowroom();
+  }),"primary",!room.dirty);save.id="room-save";
+  const saved=el("span","muted",room.dirty?"Unsaved changes":"All changes saved");saved.id="room-save-state";
+  shell.append(panel("Showroom details",details),el("div","editor-grid",panel("Selected products",chosen),panel("Approved catalog",chooser)));
+  show(el("div","",shell,el("div","savebar",saved,el("div","actions",save))));
+}
+function renderVisitor(view,released){
+  const room=state.room,shell=el("section","shell");
+  const actionBar=el("div","heading",el("div","",el("h1","",view.title),view.description?el("p","muted",view.description):null),el("div","actions",el("span","status",released?"Saved private release":"Preview")));
+  if(!released)actionBar.append(btn("Save private release",()=>action(async()=>{
+    await api("/showrooms/"+room.id+"/release","POST",{revision:view.revision,product_revisions:view.product_revisions});const saved=await api("/showrooms/"+room.id+"/release");room.release_id=saved.release_id;info("Release saved.");renderVisitor(saved,true);
+  }),"primary"));
+  shell.append(el("div","breadcrumb",btn("← Edit showroom",()=>{if(confirmLeave())action(()=>openShowroom(room.id));},"quiet")),actionBar,notice());
+  const search=el("input","input");search.type="search";search.placeholder="Search collection";search.setAttribute("aria-label","Search showroom products");
+  const grid=el("div","catalog-grid"),detail=el("div","panel-stack");shell.append(el("div","toolbar",search),grid,detail);
+  function draw(){
+    const q=search.value.toLocaleLowerCase();
+    const products=view.products.filter(p=>[p.title,p.sku,p.category,p.description,...Object.values(p.attributes||{})].some(v=>txt(v).toLocaleLowerCase().includes(q)));
+    grid.replaceChildren();detail.replaceChildren();
+    if(!products.length)grid.append(el("div","empty-state","No matching products."));
+    for(const product of products){
+      const open=el("button","card-open",imageFrame(product.photos?.[0],product.title),el("div","card-info",el("h2","",product.title),product.category?el("small","",product.category):null,el("span","price",money(product))));open.type="button";
+      open.addEventListener("click",()=>{
+        const gallery=el("div","gallery",...(product.photos||[]).map(url=>imageFrame(url,product.title)));
+        const specs=el("div","panel-stack",product.description?el("p","",product.description):null,product.sku?el("p","muted",product.sku):null,el("p","price",money(product)),entries(product.attributes).map(([k,v])=>el("div","row",el("strong","",k),txt(v))));
+        const variants=(product.variants||[]).map(v=>el("div","task",el("h3","",v.title),v.sku?el("small","",v.sku):null,money(v),entries(v.attributes).map(([k,val])=>el("p","muted",k+": "+val))));
+        detail.replaceChildren(panel(product.title,el("div","panel-stack",gallery,specs,...variants),btn("Close",()=>detail.replaceChildren(),"quiet")));detail.scrollIntoView({behavior:"smooth",block:"start"});
+      });
+      grid.append(el("article","product-card",open));
+    }
+  }
+  search.addEventListener("input",draw);draw();show(shell);
 }
 if(invite||ownerToken)renderAccess();else start();
