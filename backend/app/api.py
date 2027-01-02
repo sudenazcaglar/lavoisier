@@ -1,0 +1,314 @@
+"""Same-origin private browser API. The authenticated session supplies scope."""
+
+from dataclasses import dataclass
+from threading import Lock
+import time
+import re
+from typing import Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+
+from .access import AccessDenied, AccessInputError, SESSION_SECONDS, normalize_email
+from .catalog_sources import MAX_FILE_BYTES, SourceValidationError
+from .ingestion_service import MAX_BATCH_BYTES, Upload, submit_ingestion
+
+router=APIRouter(prefix="/api")
+
+
+@dataclass
+class Services:
+    access: object
+    review: object
+    ingestion: object | None = None
+    storage: object | None = None
+    email_sender: object | None = None
+
+
+class Input(BaseModel):
+    model_config=ConfigDict(extra="forbid",hide_input_in_errors=True)
+
+
+class TokenInput(Input):
+    token: StrictStr=Field(max_length=108)
+
+
+class InviteInput(Input):
+    label: StrictStr=Field(min_length=1,max_length=160)
+    days: int=Field(default=7,ge=1,le=30,strict=True)
+    email: StrictStr | None=Field(default=None,max_length=254)
+
+
+class TrialInput(Input):
+    enabled: bool=Field(strict=True)
+
+
+class EmailInput(Input):
+    email: StrictStr=Field(max_length=254)
+
+
+class CodeInput(EmailInput):
+    challenge_id: UUID
+    code: StrictStr=Field(pattern=r"^[0-9]{6}$")
+
+
+class RevisionInput(Input):
+    revision: StrictStr=Field(pattern=r"^[0-9a-fA-F]{16}$")
+
+
+class EditInput(RevisionInput):
+    fields: dict[str,StrictStr | None] | None=None
+    attributes: dict[str,StrictStr] | None=None
+    decisions: dict[str,Literal["confirm","dismiss"]] | None=None
+
+
+class PhotoInput(RevisionInput):
+    source_ids: list[UUID]=Field(max_length=10)
+    dismiss: list[StrictStr]=Field(default_factory=list,max_length=10)
+
+
+class VariantInput(Input):
+    id: UUID | None=None
+    title: StrictStr=Field(min_length=1,max_length=160)
+    sku: StrictStr | None=None
+    price_amount: StrictStr | None=None
+    currency: StrictStr | None=None
+    attributes: dict[str,StrictStr]=Field(default_factory=dict)
+    proposal_index: int | None=Field(default=None,ge=0,strict=True)
+
+
+class VariantsInput(RevisionInput):
+    variants: list[VariantInput]=Field(max_length=12)
+    review_proposals: dict[int,Literal["confirm","dismiss"]]=Field(default_factory=dict)
+
+
+class ApprovalInput(Input):
+    selections: dict[UUID,StrictStr]=Field(min_length=1,max_length=100)
+
+
+def services(request: Request):
+    result=getattr(request.app.state,"services",None)
+    if result is None:
+        raise HTTPException(503,"Browser access is not configured.")
+    return result
+
+
+def cookie_name(request):
+    return "__Host-lavoisier-session" if request.app.state.settings.public_origin.startswith("https://") else "lavoisier_session"
+
+
+def require_origin(request: Request):
+    # Require the configured exact browser origin on all state changes,
+    # including login/logout. Never derive it from Host or forwarded headers.
+    origin=request.app.state.settings.public_origin
+    if not origin or request.headers.get("origin")!=origin:
+        raise HTTPException(403,"Request origin is not allowed.")
+
+
+class AuthThrottle:
+    """Small per-process, bounded auth request limiter; durable OTP attempts
+    and grant uniqueness remain in SQL. No trust in client-supplied IP headers.
+    """
+    def __init__(self, *, clock=time.monotonic):
+        self._clock=clock
+        self._lock=Lock()
+        self._window=-1
+        self._total=0
+        self._peers={}
+
+    def check(self,peer):
+        window=int(self._clock()//60)
+        with self._lock:
+            if window!=self._window:
+                self._window=window
+                self._total=0
+                self._peers.clear()
+            if self._total>=120 or self._peers.get(peer,0)>=15:
+                raise HTTPException(429,"Too many access attempts. Try again shortly.")
+            self._total+=1
+            self._peers[peer]=self._peers.get(peer,0)+1
+
+
+def limit_auth(request: Request):
+    peer=request.client.host if request.client is not None else "unknown"
+    request.app.state.auth_throttle.check(peer)
+
+
+def identity(request: Request, svc=Depends(services)):
+    return svc.access.authenticate(request.cookies.get(cookie_name(request)))
+
+
+def owner(session=Depends(identity)):
+    if session.kind!="owner":
+        raise HTTPException(403,"Owner access is required.")
+    return session
+
+
+def _cookie(request,response,token):
+    response.set_cookie(cookie_name(request),token,max_age=SESSION_SECONDS,
+        httponly=True,secure=request.app.state.settings.public_origin.startswith("https://"),
+        samesite="lax",path="/")
+    return {"signed_in":True}
+
+
+def _revision(value):
+    if not isinstance(value,str) or not re.fullmatch(r"[0-9a-fA-F]{16}",value):
+        raise AccessInputError("Invalid product revision.")
+    return bytes.fromhex(value)
+
+
+@router.post("/access/invite",dependencies=[Depends(require_origin),Depends(limit_auth)])
+def redeem_invite(body:TokenInput,request:Request,response:Response,svc=Depends(services)):
+    return _cookie(request,response,svc.access.redeem_invite(body.token))
+
+
+@router.post("/access/owner",dependencies=[Depends(require_origin),Depends(limit_auth)])
+def redeem_owner(body:TokenInput,request:Request,response:Response,svc=Depends(services)):
+    return _cookie(request,response,svc.access.redeem_owner(body.token))
+
+
+@router.post("/access/email/request",dependencies=[Depends(require_origin),Depends(limit_auth)])
+def request_email(body:EmailInput,svc=Depends(services)):
+    if svc.email_sender is None:
+        raise HTTPException(503,"Email access is not configured.")
+    email=normalize_email(body.email)
+    cid,code=svc.access.begin_email_challenge(email)
+    if code is not None:
+        try:
+            # The sender must be explicitly wired by the hosted integration.
+            # Do not disclose delivery outcomes or the code to the browser.
+            svc.email_sender.send_code(email,code)
+        except Exception:
+            pass
+    return {"challenge_id":str(cid)}
+
+
+@router.post("/access/email/verify",dependencies=[Depends(require_origin),Depends(limit_auth)])
+def verify_email(body:CodeInput,request:Request,response:Response,svc=Depends(services)):
+    if svc.email_sender is None:
+        raise HTTPException(503,"Email access is not configured.")
+    return _cookie(request,response,svc.access.verify_email(body.email,body.challenge_id,body.code))
+
+
+@router.get("/access/session")
+def session_info(session=Depends(identity)):
+    return {"workspace_id":str(session.workspace_id),"kind":session.kind}
+
+
+@router.post("/access/logout",dependencies=[Depends(require_origin)])
+def logout(request:Request,response:Response,session=Depends(identity),svc=Depends(services)):
+    svc.access.logout(session)
+    response.delete_cookie(cookie_name(request),path="/",secure=request.app.state.settings.public_origin.startswith("https://"),
+                           httponly=True,samesite="lax")
+    return {"signed_in":False}
+
+
+@router.post("/admin/invitations",dependencies=[Depends(require_origin)])
+def create_invite(body:InviteInput,request:Request,session=Depends(owner),svc=Depends(services)):
+    if body.email is not None and svc.email_sender is None:
+        raise HTTPException(503,"Email access is not configured.")
+    result=svc.access.create_private_invite(session,body.label,days=body.days,email=body.email)
+    token=result.pop("invite_token")
+    # Use a fragment, never a server-visible query parameter. The client
+    # exchanges the code only after the visitor explicitly starts.
+    result["invite_url"]=request.app.state.settings.public_origin+"/#invite="+token if token else None
+    return result
+
+
+@router.post("/admin/invitations/{workspace_id}/{grant_id}/revoke",dependencies=[Depends(require_origin)])
+def revoke_invite(workspace_id:UUID,grant_id:UUID,session=Depends(owner),svc=Depends(services)):
+    svc.access.revoke(session,workspace_id,grant_id)
+    return {"revoked":True}
+
+
+@router.get("/admin/github-trial")
+def trial_state(session=Depends(owner),svc=Depends(services)):
+    return {"enabled":svc.access.github_trial_state(session),"oauth_ready":False}
+
+
+@router.patch("/admin/github-trial",dependencies=[Depends(require_origin)])
+def trial_setting(body:TrialInput,session=Depends(owner),svc=Depends(services)):
+    # No OAuth callback is mounted yet. Enable will fail closed; disable is
+    # safe even if an earlier environment mistakenly had trials enabled.
+    return {"enabled":svc.access.set_github_trial(session,body.enabled,oauth_ready=False)}
+
+
+@router.get("/products")
+def products(limit:int=100,offset:int=0,session=Depends(identity),svc=Depends(services)):
+    return svc.review.list_products(session.workspace_id,limit=limit,offset=offset)
+
+
+@router.post("/products/approve",dependencies=[Depends(require_origin)])
+def approve(body:ApprovalInput,session=Depends(identity),svc=Depends(services)):
+    return svc.review.approve_ready(session.workspace_id,{k:_revision(v) for k,v in body.selections.items()})
+
+
+@router.get("/products/{product_id}")
+def product(product_id:UUID,session=Depends(identity),svc=Depends(services)):
+    return svc.review.get_product(session.workspace_id,product_id)
+
+
+@router.patch("/products/{product_id}",dependencies=[Depends(require_origin)])
+def edit(product_id:UUID,body:EditInput,session=Depends(identity),svc=Depends(services)):
+    return svc.review.save(session.workspace_id,product_id,_revision(body.revision),fields=body.fields,
+                           attributes=body.attributes,decisions=body.decisions)
+
+
+@router.put("/products/{product_id}/photos",dependencies=[Depends(require_origin)])
+def photos(product_id:UUID,body:PhotoInput,session=Depends(identity),svc=Depends(services)):
+    return svc.review.save_photos(session.workspace_id,product_id,_revision(body.revision),body.source_ids,dismiss=body.dismiss)
+
+
+@router.put("/products/{product_id}/variants",dependencies=[Depends(require_origin)])
+def variants(product_id:UUID,body:VariantsInput,session=Depends(identity),svc=Depends(services)):
+    return svc.review.save_variants(session.workspace_id,product_id,_revision(body.revision),
+        [v.model_dump() for v in body.variants],review_proposals=body.review_proposals)
+
+
+@router.get("/photos")
+def photo_sources(limit:int=100,offset:int=0,session=Depends(identity),svc=Depends(services)):
+    return svc.review.list_photo_sources(session.workspace_id,limit=limit,offset=offset)
+
+
+@router.get("/photos/{source_id}")
+def photo_preview(source_id:UUID,session=Depends(identity),svc=Depends(services)):
+    image=svc.review.preview_photo(session.workspace_id,source_id)
+    return Response(image,media_type="image/jpeg")
+
+
+@router.get("/ingestion/{run_id}")
+def ingestion_status(run_id:UUID,session=Depends(identity),svc=Depends(services)):
+    if svc.ingestion is None:
+        raise HTTPException(503,"Catalog ingestion is not configured.")
+    return svc.ingestion.run_status(session.workspace_id,session.grant_id,run_id)
+
+
+@router.post("/ingestion",status_code=202,dependencies=[Depends(require_origin)])
+async def upload_catalog(request:Request,session=Depends(identity),svc=Depends(services)):
+    # The hosted worker and its pricing plan must be explicitly enabled.
+    # Never enqueue work when there is no approved active billing allowance.
+    if not request.app.state.settings.hosted_ingestion_enabled or svc.ingestion is None or svc.storage is None:
+        raise HTTPException(503,"Catalog ingestion is not enabled.")
+    await run_in_threadpool(svc.ingestion.require_submission_allowance,session.workspace_id,session.grant_id)
+    if not request.headers.get("content-type","").lower().startswith("multipart/form-data;"):
+        raise HTTPException(415,"Upload files as multipart form data.")
+    try:
+        async with request.form(max_files=10,max_fields=0,max_part_size=MAX_FILE_BYTES) as form:
+            uploads=[]
+            total=0
+            for field,item in form.multi_items():
+                if field!="files" or not isinstance(item,UploadFile) or not item.filename:
+                    raise SourceValidationError("Choose catalog files.")
+                data=await item.read(MAX_FILE_BYTES+1)
+                total+=len(data)
+                if not 1<=len(data)<=MAX_FILE_BYTES or total>MAX_BATCH_BYTES:
+                    raise SourceValidationError("Upload up to ten files totaling at most 50 MiB.")
+                uploads.append(Upload(item.filename,data))
+            submission=await run_in_threadpool(submit_ingestion,workspace_id=session.workspace_id,
+                grant_id=session.grant_id,uploads=uploads,store=svc.ingestion,storage=svc.storage)
+    except SourceValidationError:
+        raise
+    return {"run_id":str(submission.run_id),"enqueue_confirmed":submission.enqueue_confirmed}

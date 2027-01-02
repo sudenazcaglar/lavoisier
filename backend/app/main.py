@@ -1,27 +1,116 @@
-"""Initial HTTP application; product routes will be added incrementally."""
+"""HTTP application with a fail-closed private API."""
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
+from .access import AccessDenied, AccessInputError, SqlAccessStore, Tokens
+from .api import AuthThrottle, Services, router
+from .catalog_sources import SourceValidationError
 from .config import load_settings
+from .ingestion_data import IngestionDenied, SqlIngestionStore
+from .ingestion_service import MAX_BATCH_BYTES
+from .private_storage import PrivateStorage, StorageError
+from .product_review import ReviewError
+from .review_data import SqlReviewStore
+from .sql_data import SqlDatabase, SqlDataError
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Fail at startup if deployment configuration is invalid.
-    app.state.settings = load_settings()
-    yield
+class ApiBoundary:
+    """Bound API request bodies, even if Content-Length is absent or false."""
+    def __init__(self, app):
+        self.app=app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"]!="http" or not scope["path"].startswith("/api/"):
+            await self.app(scope,receive,send)
+            return
+        limit=MAX_BATCH_BYTES+1024*1024 if scope["path"]=="/api/ingestion" and scope["method"]=="POST" else 256*1024
+        headers=dict(scope.get("headers",[]))
+        length=headers.get(b"content-length")
+        async def safe_send(message):
+            if message["type"]=="http.response.start":
+                headers=[(k,v) for k,v in message.get("headers",[]) if k.lower() not in
+                         (b"cache-control",b"x-content-type-options",b"referrer-policy")]
+                headers.extend([(b"cache-control",b"no-store"),(b"x-content-type-options",b"nosniff"),
+                                (b"referrer-policy",b"no-referrer")])
+                message={**message,"headers":headers}
+            await send(message)
+        if length is not None and (not length.isdigit() or len(length)>12 or int(length)>limit):
+            await JSONResponse({"detail":"Request is too large."},status_code=413)(scope,receive,safe_send)
+            return
+        received=0
+        async def bounded_receive():
+            nonlocal received
+            message=await receive()
+            if message["type"]=="http.request":
+                received+=len(message.get("body",b""))
+                if received>limit:
+                    from fastapi import HTTPException
+                    raise HTTPException(413,"Request is too large.")
+            return message
+        await self.app(scope,bounded_receive,safe_send)
 
 
-def create_app() -> FastAPI:
-    app = FastAPI(title="Lavoisier", lifespan=lifespan)
+def create_app(*, settings=None, services=None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app):
+        configuration=settings if settings is not None else load_settings()
+        app.state.settings=configuration
+        db=storage=None
+        app.state.services=None
+        app.state.auth_throttle=AuthThrottle()
+        try:
+            if services is not None:
+                # Dependency injection for offline route tests; normal startup
+                # constructs only the real adapters from injected configuration.
+                app.state.services=services
+            elif configuration.public_origin and configuration.azure_sql_server and configuration.session_signing_key:
+                db=SqlDatabase(configuration)
+                if configuration.azure_storage_account:
+                    storage=PrivateStorage(configuration)
+                access=SqlAccessStore(db,Tokens(configuration.session_signing_key.get_secret_value()))
+                app.state.services=Services(access,SqlReviewStore(db,storage=storage),SqlIngestionStore(db),storage)
+            yield
+        finally:
+            if storage is not None:
+                storage.close()
+            if db is not None:
+                db.close()
+    app=FastAPI(title="Lavoisier",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+    app.add_middleware(ApiBoundary)
+    app.include_router(router)
 
-    @app.get("/health", include_in_schema=False)
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    @app.get("/health",include_in_schema=False)
+    async def health():
+        return {"status":"ok"}
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request:Request,exc):
+        # FastAPI's default may include the rejected token or original content.
+        return JSONResponse({"detail":"Check the submitted information."},status_code=422)
+
+    @app.exception_handler(AccessDenied)
+    async def access_denied(request:Request,exc):
+        return JSONResponse({"detail":"Access is unavailable or expired."},status_code=401)
+
+    @app.exception_handler(AccessInputError)
+    @app.exception_handler(SourceValidationError)
+    async def bad_input(request:Request,exc):
+        return JSONResponse({"detail":str(exc)},status_code=422)
+
+    @app.exception_handler(ReviewError)
+    @app.exception_handler(IngestionDenied)
+    async def rejected(request:Request,exc):
+        return JSONResponse({"detail":str(exc)},status_code=409)
+
+    @app.exception_handler(SqlDataError)
+    @app.exception_handler(StorageError)
+    async def unavailable(request:Request,exc):
+        return JSONResponse({"detail":"The service is temporarily unavailable."},status_code=503)
     return app
 
 
-app = create_app()
+app=create_app()

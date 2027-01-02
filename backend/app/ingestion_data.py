@@ -95,6 +95,41 @@ class SqlIngestionStore:
     def __init__(self, database: SqlDatabase):
         self._db = database
 
+    def require_submission_allowance(self, workspace_id, grant_id):
+        """Unpaid HTTP preflight; provider requests still need atomic reservations."""
+        _ids(workspace_id,grant_id)
+        with self._db.session(transactional=True) as cursor:
+            if _remaining(cursor,workspace_id,grant_id)<1:
+                raise IngestionDenied("No product allowance remains.")
+            cursor.execute("""
+                SELECT p.sponsored_ai_enabled,p.monthly_cap_microusd,
+                       COALESCE(m.spent_microusd,0)+COALESCE(m.reserved_microusd,0),
+                       g.max_ai_cost_microusd,g.max_ai_requests,
+                       COALESCE(u.spent_microusd,0)+COALESCE(u.reserved_microusd,0),
+                       COALESCE(u.consumed_requests,0)+COALESCE(u.reserved_requests,0)
+                FROM billing.policy p
+                JOIN app.access_grants g ON g.workspace_id=? AND g.id=?
+                LEFT JOIN billing.grant_usage u ON u.workspace_id=g.workspace_id AND u.grant_id=g.id
+                LEFT JOIN billing.monthly_usage m ON m.period_start=DATEFROMPARTS(YEAR(SYSUTCDATETIME()),MONTH(SYSUTCDATETIME()),1)
+                WHERE p.id=1;
+                """,str(workspace_id),str(grant_id))
+            row=cursor.fetchone()
+            if row is None or not row[0] or row[1]<=row[2] or row[3]<=row[5] or row[4]<=row[6]:
+                raise IngestionDenied("AI processing is not authorized for this access grant.")
+
+    def run_status(self,workspace_id,grant_id,run_id):
+        _ids(workspace_id,grant_id,run_id)
+        with self._db.session() as cursor:
+            cursor.execute("""
+                SELECT status,created_product_count,result_notice,error_code,uploads_ready_at
+                FROM app.ingestion_runs WHERE workspace_id=? AND grant_id=? AND id=?;
+                """,str(workspace_id),str(grant_id),str(run_id))
+            row=cursor.fetchone()
+            if row is None:
+                raise IngestionDenied("Ingestion run not found.")
+            return {"run_id":str(run_id),"status":row[0],"created_product_count":row[1],
+                    "notice":row[2],"error_code":row[3],"uploads_ready":row[4] is not None}
+
     def require_review_schema(self) -> None:
         """Stop before metered processing if the review migration is missing."""
         with self._db.session() as cursor:
