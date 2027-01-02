@@ -194,8 +194,10 @@ def verify_email(body:CodeInput,request:Request,response:Response,svc=Depends(se
 
 
 @router.get("/access/session")
-def session_info(session=Depends(identity)):
-    return {"workspace_id":str(session.workspace_id),"kind":session.kind}
+def session_info(request:Request,session=Depends(identity),svc=Depends(services)):
+    return {"workspace_id":str(session.workspace_id),"kind":session.kind,
+            "ingestion_enabled":bool(request.app.state.settings.hosted_ingestion_enabled and svc.ingestion and svc.storage),
+            "email_enabled":svc.email_sender is not None}
 
 
 @router.post("/access/logout",dependencies=[Depends(require_origin)])

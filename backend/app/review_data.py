@@ -47,11 +47,20 @@ class SqlReviewStore:
             raise ReviewError("Invalid catalog page.")
         with self._db.session() as cursor:
             cursor.execute(f"""
-                SELECT {_COLUMNS} FROM app.products
-                WHERE workspace_id=? AND review_state<>'archived'
-                ORDER BY created_at,id OFFSET ? ROWS FETCH NEXT ? ROWS ONLY;
+                SELECT {",".join("p."+column for column in _COLUMNS.split(","))}, cover.source_id
+                FROM app.products p
+                OUTER APPLY (
+                    SELECT TOP (1) m.source_id FROM app.product_media m
+                    JOIN app.sources s ON s.id=m.source_id AND s.workspace_id=m.workspace_id
+                    WHERE m.workspace_id=p.workspace_id AND m.product_id=p.id
+                      AND s.deleted_at IS NULL
+                    ORDER BY m.sort_order,m.id
+                ) cover
+                WHERE p.workspace_id=? AND p.review_state<>'archived'
+                ORDER BY p.created_at,p.id OFFSET ? ROWS FETCH NEXT ? ROWS ONLY;
                 """, str(workspace_id), offset, limit)
-            return [editor_view(_product(row)) for row in cursor.fetchall()]
+            return [{**editor_view(_product(row)), "cover_source_id": str(row[11]) if row[11] is not None else None}
+                    for row in cursor.fetchall()]
 
     @staticmethod
     def _load(cursor, workspace_id, product_id, *, lock=False):
