@@ -135,7 +135,7 @@ class ReviewTests(unittest.TestCase):
         w=uuid4()
         p=draft()
         sid,vid,mid,eid=[uuid4() for _ in range(4)]
-        db=Database([row(p),[(vid,"Black",None,None,None,"{}")],
+        db=Database([row(p),[(vid,"Black",None,None,None,"{}")],[],
             [(mid,sid,None,0,"product.jpg")],
             [(eid,"title","NOVA AIR 01",1,"{}","proposed",sid,"catalog.pdf","pdf")]])
         result=SqlReviewStore(db).get_product(w,p.id)
