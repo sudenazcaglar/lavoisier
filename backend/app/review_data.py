@@ -6,9 +6,12 @@ access layer is connected. Never derive its workspace from a request body.
 
 import json
 from dataclasses import replace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from .product_review import MAX_BULK, ReviewError, ReviewProduct, edit_product, editor_view, ready
+from .review_assets import ReviewVariant, edit_variants, photo_selection, review_photos, variant_links, variant_view
+from .catalog_sources import prepare_source, SourceValidationError
+from .private_storage import StorageError
 
 _COLUMNS = "id,revision,review_state,title,sku,category,description,price_amount,currency,attributes_json,review_payload_json"
 
@@ -34,8 +37,9 @@ def _revision(value):
 
 
 class SqlReviewStore:
-    def __init__(self, database):
+    def __init__(self, database, *, storage=None):
         self._db = database
+        self._storage = storage
 
     def list_products(self, workspace_id, *, limit=100, offset=0):
         _ids(workspace_id)
@@ -68,18 +72,9 @@ class SqlReviewStore:
             if product is None or product.state == "archived":
                 raise ReviewError("Product not found.")
             result = editor_view(product)
-            cursor.execute("""
-                SELECT id,title,sku,price_amount,currency,attributes_json
-                FROM app.product_variants
-                WHERE workspace_id=? AND product_id=? AND archived_at IS NULL
-                ORDER BY id;
-                """, workspace, pid)
-            result["variants"] = [
-                {"id":str(r[0]),"title":r[1],"sku":r[2],
-                 "price_amount":format(r[3],"f") if r[3] is not None else None,
-                 "currency":r[4],"attributes":json.loads(r[5])}
-                for r in cursor.fetchall()
-            ]
+            variants = self._variants(cursor, workspace, pid)
+            links = self._variant_links(cursor, workspace, pid, product)
+            result["variants"] = [variant_view(v, links) for v in variants]
             cursor.execute("""
                 SELECT m.id,m.source_id,m.alt_text,m.sort_order,s.original_name
                 FROM app.product_media m
@@ -146,6 +141,240 @@ class SqlReviewStore:
                       AND evidence_state<>'rejected';
                     """, str(workspace_id),str(product_id),name)
             return editor_view(replace(new, revision=bytes(row[0])))
+
+    @staticmethod
+    def _editable(cursor, workspace, pid, revision):
+        product = SqlReviewStore._load(cursor, UUID(workspace), UUID(pid), lock=True)
+        if product is None or product.state == "archived":
+            raise ReviewError("Product not found.")
+        if product.revision != revision:
+            raise ReviewError("This product has changed. Reload before saving.")
+        return product
+
+    @staticmethod
+    def _update_asset_revision(cursor, workspace, pid, product, previous_revision):
+        cursor.execute("""
+            UPDATE app.products SET review_payload_json=?,review_state='needs_review',updated_at=SYSUTCDATETIME()
+            OUTPUT inserted.revision WHERE workspace_id=? AND id=? AND revision=?;
+            """, _json(product.payload), workspace, pid, previous_revision)
+        row = cursor.fetchone()
+        if row is None:
+            raise ReviewError("This product has changed. Reload before saving.")
+        return replace(product, revision=bytes(row[0]), state="needs_review")
+
+    @staticmethod
+    def _variants(cursor, workspace, pid):
+        cursor.execute("""
+            SELECT id,title,sku,price_amount,currency,attributes_json FROM app.product_variants
+            WHERE workspace_id=? AND product_id=? AND archived_at IS NULL ORDER BY id;
+            """, workspace, pid)
+        return [ReviewVariant(UUID(str(r[0])), *r[1:5], json.loads(r[5])) for r in cursor.fetchall()]
+
+    @staticmethod
+    def _variant_links(cursor, workspace, pid, product):
+        # Include rejected evidence: it still identifies the original variant,
+        # but must never be displayed as evidence of an edited value.
+        cursor.execute("""
+            SELECT field_path,locator_json FROM app.product_evidence
+            WHERE workspace_id=? AND product_id=? AND field_path LIKE 'variants.%.title';
+            """, workspace, pid)
+        return variant_links(product, [(r[0], json.loads(r[1]) if r[1] else {}) for r in cursor.fetchall()])
+
+    @staticmethod
+    def _invalidate_variant(cursor, workspace, pid, previous, updated):
+        vid = str(previous.id)
+        if updated is None:
+            cursor.execute("""
+                UPDATE app.product_evidence SET evidence_state='rejected'
+                WHERE workspace_id=? AND product_id=? AND field_path LIKE 'variants.%'
+                  AND JSON_VALUE(locator_json,'$.variant_id')=? AND evidence_state<>'rejected';
+                """, workspace, pid, vid)
+            return
+        fields = {name for name in ("title","sku","price_amount","currency")
+                  if getattr(previous,name) != getattr(updated,name)}
+        if fields & {"price_amount","currency"}:
+            fields.update(("price_amount","currency"))
+        for name in sorted(fields):
+            cursor.execute("""
+                UPDATE app.product_evidence SET evidence_state='rejected'
+                WHERE workspace_id=? AND product_id=? AND field_path LIKE ?
+                  AND JSON_VALUE(locator_json,'$.variant_id')=? AND evidence_state<>'rejected';
+                """, workspace, pid, f"variants.%.{name}", vid)
+        changed = {name for name in previous.attributes.keys() | updated.attributes.keys()
+                   if previous.attributes.get(name) != updated.attributes.get(name)}
+        for name in sorted(changed):
+            cursor.execute("""
+                UPDATE app.product_evidence SET evidence_state='rejected'
+                WHERE workspace_id=? AND product_id=? AND field_path LIKE 'variants.%.attributes.%.value'
+                  AND JSON_VALUE(locator_json,'$.variant_id')=?
+                  AND JSON_VALUE(locator_json,'$.attribute_name') COLLATE Latin1_General_100_BIN2=?
+                  AND evidence_state<>'rejected';
+                """, workspace, pid, vid, name)
+
+    def save_variants(self, workspace_id, product_id, expected_revision, variants, *, review_proposals=None):
+        _ids(workspace_id, product_id)
+        _revision(expected_revision)
+        workspace, pid = str(workspace_id), str(product_id)
+        with self._db.session(transactional=True) as cursor:
+            old = self._editable(cursor, workspace, pid, expected_revision)
+            current = self._variants(cursor, workspace, pid)
+            links = self._variant_links(cursor, workspace, pid, old)
+            new, desired, links = edit_variants(old, current, links, variants, review_proposals)
+            if new is not old:
+                existing = {v.id: v for v in current}
+                for vid, prior in existing.items():
+                    changed = desired.get(vid)
+                    if changed is None:
+                        cursor.execute("""
+                            UPDATE app.product_variants SET archived_at=SYSUTCDATETIME()
+                            WHERE workspace_id=? AND product_id=? AND id=? AND archived_at IS NULL;
+                            """, workspace, pid, str(vid))
+                    elif changed != prior:
+                        cursor.execute("""
+                            UPDATE app.product_variants SET title=?,sku=?,price_amount=?,currency=?,attributes_json=?
+                            WHERE workspace_id=? AND product_id=? AND id=? AND archived_at IS NULL;
+                            """, changed.title,changed.sku,changed.price_amount,changed.currency,
+                            _json(changed.attributes),workspace,pid,str(vid))
+                    if changed != prior:
+                        self._invalidate_variant(cursor,workspace,pid,prior,changed)
+                for vid, value in desired.items():
+                    if vid not in existing:
+                        cursor.execute("""
+                            INSERT app.product_variants(workspace_id,id,product_id,title,sku,price_amount,currency,attributes_json)
+                            VALUES (?,?,?,?,?,?,?,?);
+                            """, workspace,str(vid),pid,value.title,value.sku,value.price_amount,value.currency,_json(value.attributes))
+                new = self._update_asset_revision(cursor,workspace,pid,new,expected_revision)
+            return {**editor_view(new), "variants": [variant_view(v,links) for v in desired.values()]}
+
+    @staticmethod
+    def _photo_sources_query(*, lock=False):
+        # Only successfully uploaded original files may be previewed/attached,
+        # including files from a run whose analysis later failed.
+        hint = "WITH (UPDLOCK,HOLDLOCK)" if lock else ""
+        return f"""
+            FROM app.sources s {hint} WHERE s.workspace_id=? AND s.source_kind='photo' AND s.deleted_at IS NULL
+              AND EXISTS (SELECT 1 FROM app.ingestion_sources i JOIN app.ingestion_runs r
+                  ON r.workspace_id=i.workspace_id AND r.id=i.run_id
+                  WHERE i.workspace_id=s.workspace_id AND i.source_id=s.id AND r.uploads_ready_at IS NOT NULL)
+        """
+
+    def list_photo_sources(self, workspace_id, *, limit=100, offset=0):
+        _ids(workspace_id)
+        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
+            raise ReviewError("Invalid photo page.")
+        with self._db.session() as cursor:
+            cursor.execute("SELECT s.id,s.original_name " + self._photo_sources_query() +
+                           " ORDER BY s.created_at,s.id OFFSET ? ROWS FETCH NEXT ? ROWS ONLY;",
+                           str(workspace_id),offset,limit)
+            return [{"source_id":str(r[0]),"original_name":r[1]} for r in cursor.fetchall()]
+
+    def _photo_metadata(self, cursor, workspace, source, *, lock=False):
+        cursor.execute("SELECT s.original_name,s.byte_size,s.sha256 " + self._photo_sources_query(lock=lock) +
+                       " AND s.id=?;", workspace,str(source))
+        row = cursor.fetchone()
+        if row is None:
+            raise ReviewError("Photo not found.")
+        return row[0], int(row[1]), bytes(row[2]).hex()
+
+    def _prepare_photo(self, workspace_id, source_id, metadata):
+        if self._storage is None:
+            raise ReviewError("Private photo storage is unavailable.")
+        name, size, digest = metadata
+        try:
+            original = self._storage.get_source(workspace_id,source_id,expected_size=size,expected_hash=digest)
+            prepared = prepare_source(source_id,name,original)
+            if prepared.kind != "photo" or prepared.image is None or prepared.sha256 != digest:
+                raise ReviewError("The photo could not be verified.")
+            return prepared.image
+        except (StorageError, SourceValidationError):
+            raise ReviewError("The photo could not be verified.") from None
+
+    def preview_photo(self, workspace_id, source_id):
+        _ids(workspace_id, source_id)
+        with self._db.session() as cursor:
+            metadata = self._photo_metadata(cursor,str(workspace_id),source_id)
+        return self._prepare_photo(workspace_id,source_id,metadata)
+
+    @staticmethod
+    def _media(cursor, workspace, pid):
+        cursor.execute("""
+            SELECT id,source_id,blob_key,sort_order FROM app.product_media
+            WHERE workspace_id=? AND product_id=? ORDER BY sort_order,id;
+            """, workspace,pid)
+        return [(UUID(str(r[0])),UUID(str(r[1])) if r[1] is not None else None,r[2],r[3])
+                for r in cursor.fetchall()]
+
+    def save_photos(self, workspace_id, product_id, expected_revision, source_ids, *, dismiss=()):
+        """Save a complete ordered selection; the first image is the cover."""
+        _ids(workspace_id,product_id)
+        _revision(expected_revision)
+        selected = photo_selection(source_ids)
+        workspace,pid = str(workspace_id),str(product_id)
+        # No network storage I/O while holding product locks. Validate first;
+        # the second transaction rechecks source metadata and the same revision.
+        with self._db.session(transactional=True) as cursor:
+            old = self._editable(cursor,workspace,pid,expected_revision)
+            new = review_photos(old,selected,dismiss)
+            current = self._media(cursor,workspace,pid)
+            metadata = {s:self._photo_metadata(cursor,workspace,s) for s in selected}
+        kept = {}
+        for row in current:
+            if row[1] in selected:
+                kept.setdefault(row[1],row)
+        keys = {}
+        for source in selected:
+            if source not in kept:
+                jpeg = self._prepare_photo(workspace_id,source,metadata[source])
+                try:
+                    keys[source] = self._storage.put_review_photo(workspace_id,source,jpeg)
+                except StorageError:
+                    raise ReviewError("The photo could not be saved.") from None
+        with self._db.session(transactional=True) as cursor:
+            old = self._editable(cursor,workspace,pid,expected_revision)
+            new = review_photos(old,selected,dismiss)
+            if any(self._photo_metadata(cursor,workspace,s,lock=True) != metadata[s]
+                   for s in sorted(selected,key=str)):
+                raise ReviewError("A selected photo has changed. Reload before saving.")
+            # The parent revision guards every writer to this child collection.
+            latest = self._media(cursor,workspace,pid)
+            if latest != current:
+                raise ReviewError("The photo selection has changed. Reload before saving.")
+            changed = (tuple(r[1] for r in latest) != selected or
+                       any(r[3] != i for i,r in enumerate(latest)))
+            if changed or new is not old:
+                keep_ids = {row[0] for row in kept.values()}
+                for mid,source,_,_ in latest:
+                    if mid not in keep_ids:
+                        cursor.execute("""
+                            DELETE FROM app.product_media WHERE workspace_id=? AND product_id=? AND id=?;
+                            """, workspace,pid,str(mid))
+                        # Historic visual evidence is not a claim about a photo
+                        # that was removed from this draft.
+                        if source is not None and source not in selected:
+                            cursor.execute("""
+                                UPDATE app.product_evidence SET evidence_state='rejected'
+                                WHERE workspace_id=? AND product_id=? AND source_id=?
+                                  AND JSON_VALUE(locator_json,'$.evidence_type')='visual_observation'
+                                  AND evidence_state<>'rejected';
+                                """, workspace,pid,str(source))
+                for order,source in enumerate(selected):
+                    if source in kept:
+                        mid,_,_,old_order = kept[source]
+                        if order != old_order:
+                            cursor.execute("""
+                                UPDATE app.product_media SET sort_order=? WHERE workspace_id=? AND product_id=? AND id=?;
+                                """, order,workspace,pid,str(mid))
+                    else:
+                        mid = uuid4()
+                        cursor.execute("""
+                            INSERT app.product_media(workspace_id,id,product_id,source_id,blob_key,sort_order)
+                            VALUES (?,?,?,?,?,?);
+                            """, workspace,str(mid),pid,str(source),keys[source],order)
+                        kept[source] = (mid,source,keys[source],order)
+                new = self._update_asset_revision(cursor,workspace,pid,new,expected_revision)
+            return {**editor_view(new), "media":[
+                {"id":str(kept[s][0]),"source_id":str(s),"sort_order":i,"original_name":metadata[s][0]}
+                for i,s in enumerate(selected)]}
 
     def approve_ready(self, workspace_id, selections):
         """Approve a bounded selection of current, eligible product revisions.

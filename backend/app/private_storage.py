@@ -176,6 +176,18 @@ class PrivateStorage:
         self._put(key, normalized_jpeg, container="catalog-media")
         return key
 
+    def put_review_photo(self, workspace_id: UUID, source_id: UUID, normalized_jpeg: bytes) -> str:
+        """Immutable content-addressed copy; releases can retain older images."""
+        from .catalog_sources import MAX_IMAGE_BYTES
+        if (not isinstance(workspace_id, UUID) or not isinstance(source_id, UUID)
+                or not isinstance(normalized_jpeg, bytes)
+                or not 1 <= len(normalized_jpeg) <= MAX_IMAGE_BYTES):
+            raise StorageError("Invalid catalog photo.")
+        digest = hashlib.sha256(normalized_jpeg).hexdigest()
+        key = f"workspaces/{workspace_id}/sources/{source_id}/catalog/{digest}.jpg"
+        self._put(key, normalized_jpeg, container="catalog-media")
+        return key
+
     def enqueue(self, message: IngestionMessage) -> None:
         try:
             # Only the durable run identifier crosses the queue. A duplicate
