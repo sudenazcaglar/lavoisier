@@ -6,6 +6,7 @@ keys, user-supplied blob paths, or document content in queue messages.
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -169,6 +170,27 @@ class PrivateStorage:
             raise
         except Exception:
             raise StorageError("Private generation record is unavailable.") from None
+
+    def get_catalog_photo(self, workspace_id: UUID, key: str) -> bytes:
+        """Read an immutable, sanitized catalog image in the specified workspace."""
+        from .catalog_sources import MAX_IMAGE_BYTES
+        if not isinstance(workspace_id, UUID) or not isinstance(key, str):
+            raise StorageError("Invalid catalog photo reference.")
+        identifier = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+        pattern = rf"workspaces/{workspace_id}/(?:sources/{identifier}/catalog/([0-9a-f]{{64}})\.jpg|runs/{identifier}/sources/{identifier}/photo\.jpg)"
+        match = re.fullmatch(pattern, key)
+        if not match:
+            raise StorageError("Invalid catalog photo reference.")
+        try:
+            props = self._blob.get_blob_client(container="catalog-media", blob=key).get_blob_properties()
+            digest = (props.metadata or {}).get("sha256")
+            if not 1 <= props.size <= MAX_IMAGE_BYTES or (match[1] and match[1] != digest):
+                raise StorageError("Invalid catalog photo integrity metadata.")
+            return self._get(key, expected_size=props.size, expected_hash=digest, container="catalog-media")
+        except StorageError:
+            raise
+        except Exception:
+            raise StorageError("Catalog photo is unavailable.") from None
 
     def put_catalog_photo(self, workspace_id: UUID, run_id: UUID, source_id: UUID, normalized_jpeg: bytes) -> str:
         key = photo_blob_key(workspace_id, run_id, source_id)

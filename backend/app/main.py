@@ -16,6 +16,7 @@ from .ingestion_service import MAX_BATCH_BYTES
 from .private_storage import PrivateStorage, StorageError
 from .product_review import ReviewError
 from .review_data import SqlReviewStore
+from .showrooms import SqlShowroomStore
 from .sql_data import SqlDatabase, SqlDataError
 
 
@@ -73,7 +74,8 @@ def create_app(*, settings=None, services=None) -> FastAPI:
                 if configuration.azure_storage_account:
                     storage=PrivateStorage(configuration)
                 access=SqlAccessStore(db,Tokens(configuration.session_signing_key.get_secret_value()))
-                app.state.services=Services(access,SqlReviewStore(db,storage=storage),SqlIngestionStore(db),storage)
+                app.state.services=Services(access,SqlReviewStore(db,storage=storage),SqlIngestionStore(db),storage,
+                                            showrooms=SqlShowroomStore(db,storage=storage))
             yield
         finally:
             if storage is not None:

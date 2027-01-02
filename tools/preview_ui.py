@@ -49,6 +49,21 @@ def products(photo):
 
 def make_handler(photo_bytes, photo_type):
     catalog = products(photo_bytes)
+    rooms, releases = {}, {}
+
+    def room_view(room):
+        return {**room, "products": [{"id": pid, "title": catalog[pid]["title"],
+                 "sku": catalog[pid]["sku"], "approved": catalog[pid]["state"] == "ready" and catalog[pid]["can_approve"]}
+                 for pid in room["product_ids"]]}
+
+    def room_preview(room):
+        items = [catalog[pid] for pid in room["product_ids"]]
+        if not items or any(p["state"] != "ready" or not p["can_approve"] for p in items):
+            return None
+        return {"title": room["title"], "description": room["description"], "revision": room["revision"],
+                "product_revisions": {p["id"]: p["revision"] for p in items},
+                "products": [{**{key: deepcopy(p[key]) for key in ("title","sku","category","description","price_amount","currency","attributes","variants")},
+                              "photos": ["/api/photos/sample-photo" for media in p["media"]]} for p in items]}
     signed_in = True
 
     class Handler(BaseHTTPRequestHandler):
@@ -88,9 +103,21 @@ def make_handler(photo_bytes, photo_type):
             if not signed_in:
                 return self.error(401, "Use the preview access code: preview")
             if path == "/api/access/session":
-                return self.reply(200, {"kind": "owner", "workspace_id": "local-preview", "ingestion_enabled": False})
+                return self.reply(200, {"kind": "owner", "workspace_id": "local-preview", "ingestion_enabled": False, "showrooms_enabled": True})
             if path == "/api/products":
                 return self.reply(200, list(catalog.values()))
+            if path == "/api/showrooms":
+                return self.reply(200, [{**r, "product_count": len(r["product_ids"])} for r in rooms.values()])
+            parts = path.split("/")
+            if len(parts) >= 4 and parts[1:3] == ["api", "showrooms"] and parts[3] in rooms:
+                room = rooms[parts[3]]
+                if len(parts) == 4:
+                    return self.reply(200, room_view(room))
+                if parts[4:] == ["preview"]:
+                    view = room_preview(room)
+                    return self.reply(200, view) if view else self.error(409, "Add approved products before previewing.")
+                if parts[4:] == ["release"] and room["release_id"] in releases:
+                    return self.reply(200, releases[room["release_id"]])
             if path == "/api/photos":
                 return self.reply(200, [{"source_id": "sample-photo", "original_name": "Local sample photo"}] if photo_bytes else [])
             if path == "/api/photos/sample-photo" and photo_bytes:
@@ -135,7 +162,36 @@ def make_handler(photo_bytes, photo_type):
                         outcomes[pid] = "not_approved"
                 return self.reply(200, outcomes)
 
+            if self.command == "POST" and path == "/api/showrooms":
+                title = body.get("title", "").strip()
+                if not title or len(rooms) >= 10:
+                    return self.error(409, "Enter a name; up to ten showrooms are allowed.")
+                rid = str(uuid4())
+                rooms[rid] = {"id": rid, "title": title, "description": body.get("description"),
+                              "revision": "0000000000000001", "release_id": None, "product_ids": []}
+                return self.reply(201, room_view(rooms[rid]))
             parts = path.split("/")
+            if len(parts) >= 4 and parts[1:3] == ["api", "showrooms"] and parts[3] in rooms:
+                room = rooms[parts[3]]
+                if body.get("revision") != room["revision"]:
+                    return self.error(409, "Reload the showroom before editing.")
+                if self.command == "PUT" and len(parts) == 4:
+                    ids = body.get("product_ids", [])
+                    if not body.get("title") or len(ids) > 100 or len(set(ids)) != len(ids) or any(
+                        pid not in catalog or catalog[pid]["state"] != "ready" or not catalog[pid]["can_approve"] for pid in ids):
+                        return self.error(409, "Choose approved products and enter a showroom name.")
+                    room.update(title=body["title"], description=body.get("description"), product_ids=ids,
+                                revision=f"{int(room['revision'], 16) + 1:016x}")
+                    return self.reply(200, room_view(room))
+                if self.command == "POST" and parts[4:] == ["release"]:
+                    view = room_preview(room)
+                    if view is None or body.get("product_revisions") != view["product_revisions"]:
+                        return self.error(409, "Open a fresh preview before saving a release.")
+                    release = str(uuid4())
+                    releases[release] = {**deepcopy(view), "release_id": release}
+                    room.update(release_id=release, revision=f"{int(room['revision'],16)+1:016x}")
+                    return self.reply(201, {"release_id": release})
+                return self.error(404, "Not available in the local preview.")
             if len(parts) not in (4, 5) or parts[1:3] != ["api", "products"] or parts[3] not in catalog:
                 return self.error(404, "Not available in the local preview.")
             item = catalog[parts[3]]
