@@ -227,7 +227,7 @@ class AssistantTests(unittest.TestCase):
         with self.assertRaises(AssistantError):
             run_assistant(self.ctx,**self.ids,ledger=ledger,model=model,approved_quote=self.quote)
         self.assertEqual([e[0] for e in self.events],["reserve_assistant","generate","finalize"])
-        self.assertEqual(self.events[0][1]["upper_bound_microusd"],self.quote.input_token_ceiling+2*MAX_COMPLETION_TOKENS)
+        self.assertEqual(self.events[0][1]["upper_bound_microusd"],self.ctx.request_wire_bound+2*MAX_COMPLETION_TOKENS)
         self.assertEqual(self.events[-1][1]["actual_microusd"],280)
         self.assertEqual(self.events[-1][1]["outcome"],"settled")
         with self.assertRaises(PermissionError):

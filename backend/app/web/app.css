@@ -13,3 +13,11 @@
 .comparison-table th:first-child{min-width:105px}
 .comparison-table .photo-frame{max-width:180px;margin-bottom:10px}
 .comparison-table th .button{display:block;margin-top:6px}
+
+/* Compact collection assistant; results use the existing product surfaces. */
+.assistant-form{display:flex;align-items:center;gap:10px}
+.assistant-form .input{flex:1;min-width:0}
+.assistant-feedback:empty{display:none}
+.assistant-feedback .row{align-items:flex-start;gap:16px;overflow-wrap:anywhere}
+.assistant-feedback .row span{flex:1}
+@media(max-width:680px){.assistant-feedback .row{flex-direction:column;gap:5px}}
