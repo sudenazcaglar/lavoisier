@@ -16,7 +16,7 @@ from .ingestion_service import MAX_BATCH_BYTES
 from .private_storage import PrivateStorage, StorageError
 from .product_review import ReviewError
 from .review_data import SqlReviewStore
-from .showrooms import SqlShowroomStore
+from .showrooms import SqlShowroomStore, ShareUnavailable
 from .sql_data import SqlDatabase, SqlDataError
 
 
@@ -37,7 +37,7 @@ class ApiBoundary:
                 headers=[(k,v) for k,v in message.get("headers",[]) if k.lower() not in
                          (b"cache-control",b"x-content-type-options",b"referrer-policy")]
                 headers.extend([(b"cache-control",b"no-store"),(b"x-content-type-options",b"nosniff"),
-                                (b"referrer-policy",b"no-referrer")])
+                                (b"referrer-policy",b"no-referrer"),(b"x-robots-tag",b"noindex, nofollow")])
                 message={**message,"headers":headers}
             await send(message)
         if length is not None and (not length.isdigit() or len(length)>12 or int(length)>limit):
@@ -64,6 +64,8 @@ def create_app(*, settings=None, services=None) -> FastAPI:
         db=storage=None
         app.state.services=None
         app.state.auth_throttle=AuthThrottle()
+        app.state.visitor_throttle=AuthThrottle(total_limit=1200,peer_limit=180)
+        app.state.inquiry_throttle=AuthThrottle(total_limit=60,peer_limit=5)
         try:
             if services is not None:
                 # Dependency injection for offline route tests; normal startup
@@ -102,6 +104,7 @@ def create_app(*, settings=None, services=None) -> FastAPI:
         return FileResponse(web / "index.html", headers={
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
+            "X-Robots-Tag": "noindex, nofollow",
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'",
         })
@@ -123,6 +126,10 @@ def create_app(*, settings=None, services=None) -> FastAPI:
     @app.exception_handler(SourceValidationError)
     async def bad_input(request:Request,exc):
         return JSONResponse({"detail":str(exc)},status_code=422)
+
+    @app.exception_handler(ShareUnavailable)
+    async def share_unavailable(request:Request,exc):
+        return JSONResponse({"detail":str(exc)},status_code=404)
 
     @app.exception_handler(ReviewError)
     @app.exception_handler(IngestionDenied)

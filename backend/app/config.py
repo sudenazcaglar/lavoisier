@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     session_signing_key: SecretStr | None = None
     public_origin: str | None = None
     hosted_ingestion_enabled: bool = False
+    public_showrooms_enabled: bool = False
+    public_inquiries_enabled: bool = False
     github_oauth_client_id: str | None = None
     github_oauth_client_secret: SecretStr | None = None
     email_api_key: SecretStr | None = None
@@ -42,6 +44,10 @@ class Settings(BaseSettings):
         if self.session_signing_key is not None:
             if len(self.session_signing_key.get_secret_value().encode("utf-8")) < 32:
                 raise ValueError("The session signing key must contain at least 32 bytes.")
+        if self.public_inquiries_enabled and not self.public_showrooms_enabled:
+            raise ValueError("Public inquiries require public showrooms.")
+        if self.public_showrooms_enabled and not self.public_origin:
+            raise ValueError("Public showrooms require a configured origin.")
         if self.public_origin is not None:
             parsed = urlsplit(self.public_origin)
             local = parsed.hostname in ("localhost", "127.0.0.1", "::1")

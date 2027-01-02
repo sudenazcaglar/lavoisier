@@ -4,7 +4,8 @@ const scalarNames = {title:"Product name",sku:"SKU",category:"Category",descript
 const state = {session:null, products:[], selected:new Set(), filter:"all", query:"", offset:0, more:false, editor:null, room:null, section:"catalog", busy:false, message:"", error:false};
 let invite = new URLSearchParams(location.hash.slice(1)).get("invite");
 let ownerToken = new URLSearchParams(location.hash.slice(1)).get("owner");
-if (location.hash) history.replaceState(null,"",location.pathname + location.search);
+const publicToken = new URLSearchParams(location.hash.slice(1)).get("showroom");
+if (location.hash && !publicToken) history.replaceState(null,"",location.pathname + location.search);
 const el = (tag, cls, ...children) => {
   const node = document.createElement(tag);
   if(cls) node.className=cls;
@@ -411,21 +412,160 @@ function renderShowroom(){
   shell.append(panel("Showroom details",details),el("div","editor-grid",panel("Selected products",chosen),panel("Approved catalog",chooser)));
   show(el("div","",shell,el("div","savebar",saved,el("div","actions",save))));
 }
-function renderVisitor(view,released){
-  const room=state.room,shell=el("section","shell");
-  const actionBar=el("div","heading",el("div","",el("h1","",view.title),view.description?el("p","muted",view.description):null),el("div","actions",el("span","status",released?"Saved private release":"Preview")));
-  if(!released)actionBar.append(btn("Save private release",()=>action(async()=>{
-    await api("/showrooms/"+room.id+"/release","POST",{revision:view.revision,product_revisions:view.product_revisions});const saved=await api("/showrooms/"+room.id+"/release");room.release_id=saved.release_id;info("Release saved.");renderVisitor(saved,true);
-  }),"primary"));
-  shell.append(el("div","breadcrumb",btn("← Edit showroom",()=>{if(confirmLeave())action(()=>openShowroom(room.id));},"quiet")),actionBar,notice());
+function visitorProducts(products, query="", category="", sort="collection"){
+  const q=query.trim().toLocaleLowerCase();
+  const selected=products.filter(p=>(!category||p.category===category)&&
+    [p.title,p.sku,p.category,p.description,...Object.values(p.attributes||{}),
+      ...(p.variants||[]).flatMap(v=>[v.title,v.sku,...Object.values(v.attributes||{})])]
+      .some(v=>txt(v).toLocaleLowerCase().includes(q)));
+  if(sort==="title")selected.sort((a,b)=>txt(a.title).localeCompare(txt(b.title)));
+  // Do not imply equivalent prices for different currencies.
+  if(sort==="price" && new Set(selected.filter(p=>money(p)).map(p=>p.currency)).size<=1)
+    selected.sort((a,b)=>(money(a)?Number(a.price_amount):Infinity)-(money(b)?Number(b.price_amount):Infinity));
+  return selected;
+}
+function comparisonRows(products){
+  return [
+    ["Price",...products.map(p=>money(p)||"—")],
+    ["Category",...products.map(p=>p.category||"—")],
+    ["SKU",...products.map(p=>p.sku||"—")],
+    ...[...new Set(products.flatMap(p=>Object.keys(p.attributes||{})))].map(name=>
+      [name,...products.map(p=>stringValue(p.attributes?.[name])||"—")])
+  ];
+}
+function publicShell(root){
+  app.replaceChildren(el("header","topbar",el("span","wordmark","Lavoisier")),root);
+  app.setAttribute("aria-busy","false");
+}
+async function openPublicShowroom(){
+  try{
+    if(!/^[0-9a-f]{48}$/.test(publicToken))throw new Error("Showroom not available.");
+    const view=await api("/public/showrooms/"+publicToken);
+    renderVisitor(view,true,publicToken);
+  }catch(e){publicShell(el("section","shell",el("div","empty-state",el("h1","","Showroom not available"),e.status===503?"Please try again later.":null)));}
+}
+function choiceSelect(label,choices,onChange){
+  const select=el("select","input");select.setAttribute("aria-label",label);
+  for(const [value,name] of choices){const o=el("option","",name);o.value=value;select.append(o);}
+  select.addEventListener("change",()=>onChange(select.value));return select;
+}
+async function sharingPanel(room,view,target){
+  const path="/showrooms/"+room.id+"/sharing";
+  const load=async()=>{
+    const shared=await api(path);
+    const days=choiceSelect("Link duration",[["7","7 days"],["1","1 day"],["30","30 days"]],()=>{});
+    const controls=el("div","panel-stack",el("p","muted","Anyone with the link can view the shared release until it expires."));
+    if(shared.active){
+      const link=el("input","input");link.readOnly=true;link.value=location.origin+"/#showroom="+shared.slug;link.setAttribute("aria-label","Showroom link");
+      controls.append(el("p","muted","Expires "+new Date(shared.expires_at).toLocaleDateString()),link,
+        el("div","actions",btn("Copy link",()=>action(async()=>{await navigator.clipboard.writeText(link.value);info("Link copied.");})),
+        btn("Revoke link",()=>action(async()=>{await api(path,"DELETE");info("Link revoked.");await load();}),"danger")),
+        shared.release_id!==view.release_id?el("p","muted","The existing link opens an earlier saved release."):null);
+    }
+    controls.append(el("div","row",days,btn(shared.active?"Replace link":"Create link",()=>action(async()=>{
+      if(shared.active&&!window.confirm("Replace the existing link? It will stop working."))return;
+      await api(path,"POST",{release_id:view.release_id,days:Number(days.value)});info("Link created.");await load();
+    }),"primary")));
+    target.replaceChildren(panel("Share showroom",controls));
+  };
+  await load();
+}
+async function inquiriesPanel(room,target){
+  const list=await api("/showrooms/"+room.id+"/inquiries");
+  target.replaceChildren(panel("Customer requests",el("div","panel-stack",list.length?list.map(q=>
+    el("article","task",el("div","row",el("h3","",q.name),el("span","muted",new Date(q.created_at).toLocaleDateString())),
+      el("p","",q.email),q.company?el("p","muted",q.company):null,q.message?el("p","",q.message):null,
+      ...q.items.map(i=>el("div","row",el("span","",i.title),el("strong","","× "+i.quantity))))):el("p","muted","No requests yet."))));
+}
+function renderVisitor(view,released,token=null){
+  const room=state.room,shell=el("section","shell"),isPublic=token!==null;
+  const products=view.products.map((p,i)=>({...p,id:p.id||"preview-"+i}));
+  const compared=new Set(),requested=new Map();
+  let query="",category="",sort="collection";
+  const actionBar=el("div","heading",el("div","",el("h1","",view.title),view.description?el("p","muted",view.description):null));
+  if(!isPublic){
+    actionBar.append(el("span","status",released?"Saved private release":"Preview"));
+    if(!released)actionBar.append(btn("Save private release",()=>action(async()=>{
+      await api("/showrooms/"+room.id+"/release","POST",{revision:view.revision,product_revisions:view.product_revisions});
+      const saved=await api("/showrooms/"+room.id+"/release");room.release_id=saved.release_id;info("Release saved.");renderVisitor(saved,true);
+    }),"primary"));
+    shell.append(el("div","breadcrumb",btn("← Edit showroom",()=>{if(confirmLeave())action(()=>openShowroom(room.id));},"quiet")));
+  }
+  shell.append(actionBar,notice());
+  const sharing=el("div","panel-stack"),requests=el("div","panel-stack");
+  if(!isPublic&&released){
+    const management=el("div","actions");
+    if(state.session?.sharing_enabled)management.append(btn("Share",()=>action(()=>sharingPanel(room,view,sharing))));
+    if(state.session?.sharing_enabled)management.append(btn("Customer requests",()=>action(()=>inquiriesPanel(room,requests))));
+    shell.append(management,sharing,requests);
+  }
   const search=el("input","input");search.type="search";search.placeholder="Search collection";search.setAttribute("aria-label","Search showroom products");
-  const grid=el("div","catalog-grid"),detail=el("div","panel-stack");shell.append(el("div","toolbar",search),grid,detail);
+  const categories=[...new Set(products.map(p=>p.category).filter(Boolean))].sort();
+  const sorts=[["collection","Collection order"],["title","Name A–Z"]];
+  if(new Set(products.filter(p=>money(p)).map(p=>p.currency)).size===1)sorts.push(["price","Price low to high"]);
+  const cat=choiceSelect("Category",[["","All categories"],...categories.map(v=>[v,v])],v=>{category=v;draw();});
+  const ordering=choiceSelect("Sort products",sorts,v=>{sort=v;draw();});
+  const grid=el("div","catalog-grid"),detail=el("div","panel-stack"),comparison=el("div","panel-stack"),inquiry=el("div","panel-stack"),selectionBar=el("div","actions");
+  shell.append(el("div","toolbar",search,cat,ordering),selectionBar,grid,detail,comparison,inquiry);
+  const contact={name:"",email:"",company:"",message:"",consent:false};
+  let requestId=null;
+  function toggleCompare(p){
+    if(compared.has(p.id))compared.delete(p.id);
+    else if(compared.size<4)compared.add(p.id);
+    else return info("Compare up to four products.",true);
+    draw();
+  }
+  function toggleRequest(p){
+    if(requested.has(p.id))requested.delete(p.id);
+    else if(requested.size<10)requested.set(p.id,1);
+    else return info("Choose up to ten products per request.",true);
+    draw();drawInquiry();
+  }
+  function drawComparison(){
+    comparison.replaceChildren();
+    if(compared.size<2)return;
+    const selected=products.filter(p=>compared.has(p.id)),table=el("table","comparison-table");
+    table.append(el("thead","",el("tr","",el("th","","Product"),...selected.map(p=>el("th","",imageFrame(p.photos?.[0],p.title),p.title,btn("Remove",()=>toggleCompare(p),"quiet"))))));
+    const body=el("tbody","");
+    for(const row of comparisonRows(selected))body.append(el("tr","",el("th","",row[0]),...row.slice(1).map(v=>el("td","",v))));
+    table.append(body);
+    comparison.append(panel("Compare products",el("div","comparison-scroll",table),btn("Clear",()=>{compared.clear();draw();},"quiet")));
+  }
+  function drawInquiry(){
+    inquiry.replaceChildren();
+    if(!isPublic||!view.inquiries_enabled||!requested.size)return;
+    const form=el("form","panel-stack");
+    for(const p of products.filter(p=>requested.has(p.id))){
+      const quantity=el("input","input");quantity.type="number";quantity.min=1;quantity.max=1000;quantity.required=true;quantity.value=requested.get(p.id);quantity.setAttribute("aria-label","Quantity for "+p.title);
+      quantity.addEventListener("input",()=>requested.set(p.id,Number(quantity.value)));
+      form.append(el("div","row",el("strong","",p.title),quantity,btn("Remove",()=>toggleRequest(p),"quiet")));
+    }
+    form.append(el("div","field-grid",field("Name",contact.name,v=>contact.name=v,{max:160}),
+      field("Email",contact.email,v=>contact.email=v,{type:"email",max:254}),
+      field("Company",contact.company,v=>contact.company=v,{max:160,wide:true}),
+      field("Message",contact.message,v=>contact.message=v,{max:2000,multiline:true,wide:true})));
+    const consent=check("Share contact details with the showroom owner",contact.consent,v=>contact.consent=v);
+    const submit=el("button","button primary","Submit request");submit.type="submit";
+    form.append(el("label","row",consent,"Share my contact details with the showroom owner for this request."),submit);
+    form.addEventListener("submit",e=>{e.preventDefault();action(async()=>{
+      if(!contact.name.trim()||!contact.email.trim()||!contact.consent)throw new Error("Enter your name, email and consent.");
+      if([...requested.values()].some(q=>!Number.isInteger(q)||q<1||q>1000))throw new Error("Enter valid quantities.");
+      requestId=requestId||crypto.randomUUID();
+      await api("/public/showrooms/"+token+"/inquiries","POST",{request_id:requestId,release_id:view.release_id,
+        name:contact.name.trim(),email:contact.email.trim(),company:optional(contact.company),message:optional(contact.message),
+        consent:contact.consent,items:[...requested].map(([item_id,quantity])=>({item_id,quantity}))});
+      requestId=null;requested.clear();Object.assign(contact,{name:"",email:"",company:"",message:"",consent:false});
+      draw();inquiry.replaceChildren(el("div","panel",el("h2","","Request received.")));info("Request received.");
+    });});
+    inquiry.append(panel("Your request",form));
+  }
   function draw(){
-    const q=search.value.toLocaleLowerCase();
-    const products=view.products.filter(p=>[p.title,p.sku,p.category,p.description,...Object.values(p.attributes||{})].some(v=>txt(v).toLocaleLowerCase().includes(q)));
-    grid.replaceChildren();detail.replaceChildren();
-    if(!products.length)grid.append(el("div","empty-state","No matching products."));
-    for(const product of products){
+    grid.replaceChildren();detail.replaceChildren();selectionBar.replaceChildren();
+    if(compared.size)selectionBar.append(btn("Compare ("+compared.size+")",()=>comparison.scrollIntoView({behavior:"smooth",block:"start"}),"",compared.size<2),btn("Clear selection",()=>{compared.clear();draw();},"quiet"));
+    if(requested.size)selectionBar.append(btn("Your request ("+requested.size+")",()=>inquiry.scrollIntoView({behavior:"smooth",block:"start"}),"primary"));
+    const filtered=visitorProducts(products,query,category,sort);
+    if(!filtered.length)grid.append(el("div","empty-state","No matching products."));
+    for(const product of filtered){
       const open=el("button","card-open",imageFrame(product.photos?.[0],product.title),el("div","card-info",el("h2","",product.title),product.category?el("small","",product.category):null,el("span","price",money(product))));open.type="button";
       open.addEventListener("click",()=>{
         const gallery=el("div","gallery",...(product.photos||[]).map(url=>imageFrame(url,product.title)));
@@ -433,9 +573,15 @@ function renderVisitor(view,released){
         const variants=(product.variants||[]).map(v=>el("div","task",el("h3","",v.title),v.sku?el("small","",v.sku):null,money(v),entries(v.attributes).map(([k,val])=>el("p","muted",k+": "+val))));
         detail.replaceChildren(panel(product.title,el("div","panel-stack",gallery,specs,...variants),btn("Close",()=>detail.replaceChildren(),"quiet")));detail.scrollIntoView({behavior:"smooth",block:"start"});
       });
-      grid.append(el("article","product-card",open));
+      const compare=btn(compared.has(product.id)?"Selected for comparison":"Compare",()=>toggleCompare(product),"quiet",!compared.has(product.id)&&compared.size>=4);
+      compare.setAttribute("aria-pressed",String(compared.has(product.id)));
+      const actions=el("div","card-info",compare);
+      if(isPublic&&view.inquiries_enabled){const add=btn(requested.has(product.id)?"Remove from request":"Add to request",()=>toggleRequest(product),"",!requested.has(product.id)&&requested.size>=10);add.setAttribute("aria-pressed",String(requested.has(product.id)));actions.append(add);}
+      grid.append(el("article","product-card",open,actions));
     }
+    drawComparison();
   }
-  search.addEventListener("input",draw);draw();show(shell);
+  search.addEventListener("input",()=>{query=search.value;draw();});draw();drawInquiry();
+  if(isPublic)publicShell(shell);else show(shell);
 }
-if(invite||ownerToken)renderAccess();else start();
+if(publicToken)openPublicShowroom();else if(invite||ownerToken)renderAccess();else start();

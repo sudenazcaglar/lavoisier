@@ -1,10 +1,11 @@
-"""Workspace-scoped showroom drafts and immutable, private releases.
-
-The existing SQL tables are sufficient. No public endpoint, AI call or
-additional storage resource is part of this stage.
-"""
+"""Workspace-scoped showroom drafts, immutable releases and bounded sharing."""
 from copy import deepcopy
 import json
+from datetime import datetime, timedelta, timezone
+import re
+import secrets
+
+from .access import normalize_email
 from uuid import UUID, uuid4
 
 from .product_review import ReviewError, ready, _text
@@ -85,7 +86,9 @@ class SqlShowroomStore:
         row = cursor.fetchone()
         if row is None:
             raise ReviewError("Showroom not found.")
-        return {"id": str(row[0]), "title": row[1], "description": json.loads(row[2]).get("description"),
+        settings = json.loads(row[2])
+        return {"id": str(row[0]), "title": row[1], "description": settings.get("description"),
+                "sharing": settings.get("sharing"),
                 "release_id": str(row[3]) if row[3] else None, "revision": bytes(row[4]).hex()}
 
     @staticmethod
@@ -155,6 +158,8 @@ class SqlShowroomStore:
         with self._db.session(transactional=True) as cursor:
             current = self._room(cursor, workspace, room, lock=True)
             preview_revision(revision.hex(), current["revision"])
+            if current.get("sharing"):
+                settings["sharing"] = current["sharing"]
             products = self._products(cursor, workspace, ids)
             for product in products.values():
                 require_approved(product)
@@ -197,8 +202,8 @@ class SqlShowroomStore:
             current, revisions, records = self._snapshot(cursor, workspace, room)
         return {"title": current["title"], "description": current["description"],
                 "revision": current["revision"], "product_revisions": revisions,
-                "products": [visible_item(item, [f"/api/showrooms/{room}/preview/items/{pid}/photos/{i}"
-                                                for i in range(len(item["photos"]))])
+                "products": [{"id": str(pid), **visible_item(item, [f"/api/showrooms/{room}/preview/items/{pid}/photos/{i}"
+                                                for i in range(len(item["photos"]))])}
                              for pid, item in records]}
 
     def preview_photo(self, workspace, room, product_id, index):
@@ -267,7 +272,7 @@ class SqlShowroomStore:
             items = [(str(r[0]), json.loads(r[1])) for r in cursor.fetchall()]
         base = f"/api/showrooms/{room}/releases/{release}/items/"
         return {"title": settings["title"], "description": settings.get("description"), "release_id": release,
-                "products": [visible_item(item, [base + id + f"/photos/{i}" for i in range(len(item.get("photos", [])))])
+                "products": [{"id": id, **visible_item(item, [base + id + f"/photos/{i}" for i in range(len(item.get("photos", [])))])}
                              for id, item in items]}
 
     def release_photo(self, workspace, room, release, item, index):
@@ -290,3 +295,180 @@ class SqlShowroomStore:
         if self._storage is None:
             raise ReviewError("Photo storage is unavailable.")
         return self._storage.get_catalog_photo(workspace, key)
+
+    def sharing_status(self, workspace, room):
+        _ids(workspace, room)
+        with self._db.session() as cursor:
+            cursor.execute("""
+                SELECT slug,settings_json FROM app.showrooms WHERE workspace_id=? AND id=?;
+                """, str(workspace), str(room))
+            row = cursor.fetchone()
+            if row is None:
+                raise ReviewError("Showroom not found.")
+            sharing = active_sharing(json.loads(row[1]).get("sharing"))
+            if sharing is None or not valid_slug(row[0]):
+                return {"active": False}
+            return {"active": True, "slug": row[0], **sharing}
+
+    def set_sharing(self, workspace, room, release, days=7):
+        _ids(workspace, room)
+        if release is not None and (not isinstance(release, UUID) or type(days) is not int or not 1 <= days <= 30):
+            raise ReviewError("Choose a saved release and a valid link duration.")
+        with self._db.session(transactional=True) as cursor:
+            current = self._room(cursor, workspace, room, lock=True)
+            settings = {"description": current["description"]}
+            slug = secrets.token_hex(24)
+            if release is not None:
+                if current["release_id"] != str(release):
+                    raise ReviewError("Open the current saved release before sharing.")
+                settings["sharing"] = {
+                    "release_id": str(release),
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(),
+                }
+            cursor.execute("""
+                UPDATE app.showrooms SET slug=?,settings_json=?,updated_at=SYSUTCDATETIME()
+                WHERE workspace_id=? AND id=?;
+                """, slug, _json(settings), str(workspace), str(room))
+        return {"active": True, "slug": slug, **settings["sharing"]} if release is not None else {"active": False}
+
+    @staticmethod
+    def _shared(cursor, slug, *, lock=False):
+        if not valid_slug(slug):
+            raise ShareUnavailable("Showroom not available.")
+        hint = "WITH (UPDLOCK,HOLDLOCK)" if lock else "WITH (HOLDLOCK)"
+        cursor.execute(f"""
+            SELECT workspace_id,id,settings_json FROM app.showrooms {hint} WHERE slug=?;
+            """, slug)
+        row = cursor.fetchone()
+        if row is None:
+            raise ShareUnavailable("Showroom not available.")
+        sharing = active_sharing(json.loads(row[2]).get("sharing"))
+        if sharing is None:
+            raise ShareUnavailable("Showroom not available.")
+        workspace, room, release = UUID(str(row[0])), UUID(str(row[1])), sharing["release_id"]
+        cursor.execute("""
+            SELECT public_settings_json FROM app.showroom_releases
+            WHERE workspace_id=? AND showroom_id=? AND id=?;
+            """, str(workspace), str(room), release)
+        record = cursor.fetchone()
+        if record is None:
+            raise ShareUnavailable("Showroom not available.")
+        return workspace, room, release, json.loads(record[0])
+
+    def public_release(self, slug):
+        with self._db.session(transactional=True) as cursor:
+            workspace, _, release, settings = self._shared(cursor, slug)
+            cursor.execute("""
+                SELECT id,public_product_json FROM app.release_items
+                WHERE workspace_id=? AND release_id=? ORDER BY sort_order,id;
+                """, str(workspace), release)
+            items = [(str(r[0]), json.loads(r[1])) for r in cursor.fetchall()]
+        base = f"/api/public/showrooms/{slug}/items/"
+        return {"title": settings["title"], "description": settings.get("description"), "release_id": release,
+                "products": [{"id": item_id, **visible_item(item,
+                    [base + item_id + f"/photos/{i}" for i in range(len(item.get("photos", [])))])}
+                    for item_id, item in items]}
+
+    def public_photo(self, slug, item, index):
+        if not isinstance(item, UUID) or type(index) is not int or not 0 <= index < 10:
+            raise ShareUnavailable("Photo not available.")
+        with self._db.session(transactional=True) as cursor:
+            workspace, _, release, _ = self._shared(cursor, slug)
+            cursor.execute("""
+                SELECT public_product_json FROM app.release_items
+                WHERE workspace_id=? AND release_id=? AND id=?;
+                """, str(workspace), release, str(item))
+            row = cursor.fetchone()
+            if row is None:
+                raise ShareUnavailable("Photo not available.")
+            photos = json.loads(row[0]).get("photos", [])
+            if index >= len(photos) or self._storage is None:
+                raise ShareUnavailable("Photo not available.")
+            key = photos[index]["blob_key"]
+        return self._storage.get_catalog_photo(workspace, key)
+
+    def submit_inquiry(self, slug, release, request_id, name, email, company, message, items):
+        name = _text(name, 160)
+        if not name:
+            raise ReviewError("Enter your name.")
+        email = normalize_email(email)
+        company, message = _text(company, 160), _text(message, 2000)
+        if (not isinstance(request_id, UUID) or not 1 <= len(items) <= 10
+                or len({i for i, _ in items}) != len(items)
+                or any(not isinstance(i, UUID) or type(q) is not int or not 1 <= q <= 1000 for i, q in items)):
+            raise ReviewError("Choose 1–10 distinct products with valid quantities.")
+        with self._db.session(transactional=True) as cursor:
+            workspace, _, shared_release, _ = self._shared(cursor, slug, lock=True)
+            if str(release) != shared_release:
+                raise ShareUnavailable("Showroom changed. Reload before submitting.")
+            w, r, k = str(workspace), shared_release, str(request_id)
+            # A workspace lock serializes submissions across its showrooms.
+            cursor.execute("SELECT id FROM app.workspaces WITH (UPDLOCK,HOLDLOCK) WHERE id=?;", w)
+            if cursor.fetchone() is None:
+                raise ShareUnavailable("Showroom not available.")
+            cursor.execute("SELECT id FROM app.inquiries WHERE workspace_id=? AND release_id=? AND id=?;", w, r, k)
+            if cursor.fetchone() is not None:
+                return {"received": True}
+            cursor.execute("""
+                SELECT COUNT(*),SUM(CASE WHEN created_at>=DATEADD(day,-1,SYSUTCDATETIME()) THEN 1 ELSE 0 END)
+                FROM app.inquiries WHERE workspace_id=?;
+                """, w)
+            total, recent = cursor.fetchone()
+            if total >= 100 or (recent or 0) >= 25:
+                raise ReviewError("This showroom cannot receive more requests at the moment.")
+            cursor.execute("SELECT id FROM app.release_items WHERE workspace_id=? AND release_id=?;", w, r)
+            available = {str(row[0]) for row in cursor.fetchall()}
+            if any(str(i) not in available for i, _ in items):
+                raise ReviewError("A selected product is no longer available.")
+            cursor.execute("""
+                INSERT INTO app.inquiries(workspace_id,release_id,id,buyer_name,buyer_email,company,message)
+                VALUES (?,?,?,?,?,?,?);
+                """, w, r, k, name, email, company, message)
+            for item, quantity in items:
+                cursor.execute("""
+                    INSERT INTO app.inquiry_items(workspace_id,release_id,inquiry_id,release_item_id,quantity)
+                    VALUES (?,?,?,?,?);
+                    """, w, r, k, str(item), quantity)
+        return {"received": True}
+
+    def list_inquiries(self, workspace, room):
+        _ids(workspace, room)
+        with self._db.session() as cursor:
+            self._room(cursor, workspace, room)
+            cursor.execute("""
+                SELECT q.id,q.buyer_name,q.buyer_email,q.company,q.message,q.status,q.created_at,
+                       i.title,l.quantity,i.sku,r.id
+                FROM app.inquiries q
+                JOIN app.showroom_releases r ON r.workspace_id=q.workspace_id AND r.id=q.release_id
+                JOIN app.inquiry_items l ON l.workspace_id=q.workspace_id AND l.release_id=q.release_id AND l.inquiry_id=q.id
+                JOIN app.release_items i ON i.workspace_id=l.workspace_id AND i.release_id=l.release_id AND i.id=l.release_item_id
+                WHERE r.workspace_id=? AND r.showroom_id=? ORDER BY q.created_at DESC,q.id,i.sort_order;
+                """, str(workspace), str(room))
+            result = {}
+            for row in cursor.fetchall():
+                record = result.setdefault((str(row[10]), str(row[0])), dict(zip(
+                    ("id", "name", "email", "company", "message", "status", "created_at"),
+                    (str(row[0]), *row[1:6], row[6].isoformat() + "Z"))))
+                record.setdefault("items", []).append({"title": row[7], "quantity": row[8], "sku": row[9]})
+        return list(result.values())
+
+
+class ShareUnavailable(ReviewError):
+    """Return the same not-found response for absent, expired and revoked links."""
+
+
+def valid_slug(slug):
+    return isinstance(slug, str) and re.fullmatch(r"[0-9a-f]{48}", slug) is not None
+
+
+def active_sharing(sharing, *, now=None):
+    if not isinstance(sharing, dict):
+        return None
+    try:
+        release = str(UUID(sharing["release_id"]))
+        expires = datetime.fromisoformat(sharing["expires_at"])
+        if expires.tzinfo is None or expires <= (now or datetime.now(timezone.utc)):
+            return None
+        return {"release_id": release, "expires_at": expires.isoformat()}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
